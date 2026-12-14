@@ -71,7 +71,7 @@ export const AboutSettings: React.FC = () => {
           <Button
             variant="secondary"
             size="md"
-            onClick={() => openUrl("https://github.com/Axyl07/Handy")}
+            onClick={() => openUrl("https://github.com/Axyl07/Mandy")}
           >
             {t("settings.about.sourceCode.button")}
           </Button>

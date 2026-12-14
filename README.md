@@ -53,7 +53,7 @@ Configure these options under **Settings > Post Process > Context & Smart Editin
 
 ### Installation
 
-1. Download the latest Windows installer (`Mandy_*_x64-setup.exe`) from the [releases page](https://github.com/Axyl07/Handy/releases) or build from source using [BUILD.md](BUILD.md).
+1. Download the latest Windows installer (`Mandy_*_x64-setup.exe`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
 2. Install and launch Mandy, then grant microphone and accessibility permissions if prompted.
 3. Open **Settings > Models** and download a speech model (such as Parakeet Unified English 0.6B, Qwen3-ASR 0.6B, or Whisper).
 4. Open **Settings > Post Process** to install `llama-server` and download a local LLM, or configure a cloud provider.

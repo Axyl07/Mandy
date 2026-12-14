@@ -971,7 +971,7 @@ mod tests {
             AppCategory::Email
         );
         assert_eq!(
-            classify_app("chrome.exe", "Pull Requests · Axyl07/Handy - GitHub"),
+            classify_app("chrome.exe", "Pull Requests · Axyl07/Mandy - GitHub"),
             AppCategory::Code
         );
         assert_eq!(
@@ -1015,7 +1015,7 @@ mod tests {
         ));
         assert!(!is_privacy_redacted(
             "brave.exe",
-            "GitHub - Axyl07/Handy",
+            "GitHub - Axyl07/Mandy",
             &cfg.privacy_denylist
         ));
     }
