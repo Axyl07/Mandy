@@ -21,6 +21,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           # libvulkan-dev + glslc + spirv-headers let transcribe-cpp-sys build
           # ggml's Vulkan backend (the Linux `vulkan` feature). Mirrors the apt
