@@ -1,26 +1,26 @@
 # Mandy
 
-**A private, offline-first speech-to-text and smart dictation application — everything great about [Handy](https://github.com/cjpais/Handy), supercharged with real-time local AI cleanup, full-display screen recognition, selected-text editing, and smart formatting.**
+**A private, offline-first speech-to-text and smart dictation application built on [Handy](https://github.com/cjpais/Handy) — adding real-time local AI cleanup, full-display screen recognition, selected-text editing, and smart formatting to bridge the last mile from raw transcripts to send-ready text.**
 
 Press a shortcut, speak naturally, and get clean, context-aware text pasted straight into whatever app you are using. Both speech recognition and AI cleanup run locally on your machine by default, with full freedom to switch to a cloud provider or hybrid failover whenever you choose.
 
-## Why Mandy Over Handy?
+## Closing the Last Mile Beyond Handy
 
-Upstream [Handy](https://github.com/cjpais/Handy) delivers great offline speech transcription, while leaving you with raw transcripts, minimal post-processing hooks, and no awareness of what is on your screen. **Mandy** turns that foundation into an intelligent, low-latency dictation assistant across **Windows**, **macOS**, and **Linux**:
+[Handy](https://github.com/cjpais/Handy) already delivers fast, reliable offline speech recognition. **Mandy** builds directly on that foundation with the high-leverage AI and OS-context polish that eliminates manual cleanups afterward—turning raw speech output into send-ready writing across **Windows**, **macOS**, and **Linux**:
 
-| Capability                     | Upstream Handy                                            | Mandy                                                                                                                                    |
-| :----------------------------- | :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
-| **Stage-2 AI Cleanup**         | Raw transcript (or basic prompt webhook)                  | Managed local `llama-server` sidecar (CUDA / Vulkan / Metal / CPU) + smart cleanup prompt with `4096`-token context & KV cache reuse     |
-| **Long Dictation Latency**     | Processes everything after recording stops                | **Real-time incremental cleanup** processes completed clauses while you speak so release only cleans the final tail                      |
-| **Screen & Term Recognition**  | None (ASR guesses spellings blindly)                      | **Full-display OCR (Windows) + visible window & accessibility context** with phonetic/fuzzy matching (`"tripod"` → `Tripo3D`)            |
-| **Numbers & Multipliers**      | Whatever ASR emits (`"one two three"`, `"hundred times"`) | Automatic numeral & multiplier formatting (`1, 2, 3`, `100x faster`, `5 minutes`) while preserving natural idioms (`"one of"`, `"once"`) |
-| **Tone & Context Awareness**   | Same formatting everywhere                                | **Per-app tone profiles** (Casual in chat, Formal in email/docs, Technical in editors/terminals) + custom rules                          |
-| **Selected-Text Edit Mode**    | Paste only                                                | Highlight text, hold shortcut, speak an instruction (_"make this shorter"_, _"turn into bullet points"_) to edit in place                |
-| **Personal Dictionary**        | Basic word hints on supported backends                    | Prompt-injected + **deterministic post-LLM spoken-to-written replacements** across every ASR model                                       |
-| **Privacy Guardrails**         | Basic local processing                                    | Password-field blocks, terminal `Ctrl+C` guards, and **pre-OCR black-out masking** of denylisted/private windows                         |
-| **Cloud Failover**             | Single provider                                           | **Bi-directional failover**: Cloud → Local `llama-server` offline fallback, and optional Local → Cloud fallback                          |
-| **Recording Overlay Controls** | Cancel button only                                        | **Clickable Finish button** (left teal indicator morphs into a stop square on hover) + Cancel (`×`) with zero focus stealing             |
-| **Visual Identity**            | Pink accent theme                                         | **Muted deep ocean-teal `oklch()` theme**, custom Mandy branding, and isolated `com.axyl.mandy` app data                                 |
+| Where Mandy Goes Further       | Upstream Handy                                                | Mandy                                                                                                                                    |
+| :----------------------------- | :------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| **Stage-2 AI Cleanup**         | Basic post-processing prompt or raw transcript                | Managed local `llama-server` sidecar (CUDA / Vulkan / Metal / CPU) + smart cleanup prompt with `4096`-token context & KV cache reuse     |
+| **Long Dictation Latency**     | Runs post-processing only after recording stops               | **Real-time incremental cleanup** processes completed clauses while you speak so release only cleans the final tail                      |
+| **Screen & Term Recognition**  | Relies solely on ASR audio guesses                            | **Full-display OCR (Windows) + visible window & accessibility context** with phonetic/fuzzy matching (`"tripod"` → `Tripo3D`)            |
+| **Numbers & Multipliers**      | Keeps raw spoken words (`"one two three"`, `"hundred times"`) | Automatic numeral & multiplier formatting (`1, 2, 3`, `100x faster`, `5 minutes`) while preserving natural idioms (`"one of"`, `"once"`) |
+| **Tone & Context Awareness**   | Identical style regardless of app                             | **Per-app tone profiles** (Casual in chat, Formal in email/docs, Technical in editors/terminals) + custom rules                          |
+| **Selected-Text Edit Mode**    | Dictate & paste only                                          | Highlight text, hold shortcut, speak an instruction (_"make this shorter"_, _"turn into bullet points"_) to edit in place                |
+| **Personal Dictionary**        | Custom word list on supported backends                        | Prompt-injected + **deterministic post-LLM spoken-to-written replacements** across every ASR model                                       |
+| **Privacy Guardrails**         | Local audio processing                                        | Password-field blocks, terminal `Ctrl+C` guards, and **pre-OCR black-out masking** of denylisted/private windows                         |
+| **Cloud Failover**             | Single configured endpoint                                    | **Bi-directional failover**: Cloud → Local `llama-server` offline fallback, and optional Local → Cloud fallback                          |
+| **Recording Overlay Controls** | Cancel button only                                            | **Clickable Finish button** (left teal indicator morphs into a stop square on hover) + Cancel (`×`) with zero focus stealing             |
+| **Visual Identity**            | Pink accent theme                                             | **Muted deep ocean-teal `oklch()` theme**, custom Mandy branding, and isolated `com.axyl.mandy` app data                                 |
 
 ## What Mandy Adds
 
