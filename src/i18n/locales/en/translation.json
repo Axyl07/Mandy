@@ -660,7 +660,7 @@
           "install": "Install llama-server",
           "reinstall": "Reinstall",
           "backends": {
-            "auto": "Auto (CUDA on Windows)",
+            "auto": "Auto (CUDA / Vulkan / Metal)",
             "cuda": "CUDA 12.4",
             "vulkan": "Vulkan",
             "cpu": "CPU"
@@ -768,7 +768,7 @@
         },
         "screenContext": {
           "title": "On-screen context hints",
-          "description": "Read focused field and nearby visible text via Windows UI Automation so the model spells names and technical terms on your screen accurately. Password fields and denylisted apps are never read."
+          "description": "Read focused field and nearby visible text via OS accessibility APIs (Windows UI Automation, macOS Accessibility, Linux AT-SPI2) so the model spells names and technical terms on your screen accurately. Password fields and denylisted apps are never read."
         },
         "commandMode": {
           "title": "Selected-text edit mode",
@@ -776,7 +776,7 @@
         },
         "clipboardFallback": {
           "title": "Clipboard fallback for legacy apps",
-          "description": "Briefly probe the selection with Ctrl+C only if UI Automation cannot read highlighted text. Strictly disabled in terminals and denylisted apps."
+          "description": "Briefly probe the selection with copy (Ctrl+C / Cmd+C) only if OS accessibility APIs cannot read highlighted text. Strictly disabled in terminals and denylisted apps."
         },
         "cloudToLocal": {
           "title": "Offline fallback to local LLM",

@@ -690,6 +690,40 @@ impl LocalLlmManager {
 
         if let Some(bin_dir) = binary_path.parent() {
             cmd.current_dir(bin_dir);
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut paths = vec![bin_dir.to_path_buf()];
+                if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("LD_LIBRARY_PATH", joined);
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let mut paths = vec![bin_dir.to_path_buf()];
+                if let Some(existing) = std::env::var_os("DYLD_LIBRARY_PATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("DYLD_LIBRARY_PATH", joined);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // Ensure llama-server receives SIGTERM and releases GPU VRAM if Mandy exits abruptly.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
         }
 
         #[cfg(windows)]
@@ -1036,7 +1070,7 @@ impl LocalLlmManager {
         .emit(&self.app_handle);
 
         let client = reqwest::Client::builder()
-            .user_agent("Handy/1.0 (+https://github.com/cjpais/Handy)")
+            .user_agent("Mandy/1.0 (+https://github.com/Axyl07/Mandy)")
             .connect_timeout(Duration::from_secs(15))
             .build()?;
 
@@ -1210,7 +1244,7 @@ impl LocalLlmManager {
     ) -> Result<()> {
         let existing_len = fs::metadata(partial_path).map(|m| m.len()).unwrap_or(0);
         let client = reqwest::Client::builder()
-            .user_agent("Handy/1.0 (+https://github.com/cjpais/Handy)")
+            .user_agent("Mandy/1.0 (+https://github.com/Axyl07/Mandy)")
             .connect_timeout(Duration::from_secs(15))
             .build()?;
 
@@ -1324,8 +1358,11 @@ pub fn build_llama_server_args(model_path: &Path, cfg: &LocalLlmConfig) -> Vec<S
 #[derive(Clone, Copy)]
 struct AssetMatcher {
     /// Required lowercase filename prefix (e.g. `"llama-"` vs `"cudart-llama"`),
-    /// so `cudart-llama-...` never shadows the main `llama-bXXXX-...` binary zip.
+    /// so `cudart-llama-...` never shadows the main `llama-bXXXX-...` binary archive.
     prefix: &'static str,
+    /// Whether direct release filenames include `-{tag}-bin-` (true for `llama-*` and
+    /// Linux `cudart-llama-bXXXX-bin-*`; false for Windows `cudart-llama-bin-*`).
+    include_tag: bool,
     contains: &'static [&'static str],
 }
 
@@ -1357,10 +1394,11 @@ fn fallback_direct_runtime_assets(tag: &str, matchers: &[AssetMatcher]) -> Vec<(
         .iter()
         .filter_map(|m| {
             let suffix = *m.contains.first()?;
-            let filename = if m.prefix == "cudart-llama" {
-                format!("cudart-llama-bin-{suffix}")
+            let stem = m.prefix.trim_end_matches('-');
+            let filename = if m.include_tag {
+                format!("{stem}-{tag}-bin-{suffix}")
             } else {
-                format!("llama-{tag}-bin-{suffix}")
+                format!("{stem}-bin-{suffix}")
             };
             let url =
                 format!("https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}");
@@ -1370,8 +1408,8 @@ fn fallback_direct_runtime_assets(tag: &str, matchers: &[AssetMatcher]) -> Vec<(
 }
 
 /// Asset matchers for downloading official `ggml-org/llama.cpp` prebuilt binaries.
-/// On Windows CUDA, returns BOTH the `llama-*-win-cuda-12.4-x64.zip` binary pack and the
-/// companion `cudart-llama-bin-win-cuda-12.4-x64.zip` runtime DLLs.
+/// On Windows/Linux CUDA, returns BOTH the main `llama-*` binary pack and the
+/// companion `cudart-llama-*` CUDA runtime libraries.
 fn runtime_asset_matchers(backend: LocalLlmRuntimeBackend) -> Vec<AssetMatcher> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -1379,30 +1417,41 @@ fn runtime_asset_matchers(backend: LocalLlmRuntimeBackend) -> Vec<AssetMatcher> 
             LocalLlmRuntimeBackend::Auto | LocalLlmRuntimeBackend::Cuda => vec![
                 AssetMatcher {
                     prefix: "llama-",
+                    include_tag: true,
                     contains: &["win-cuda-12.4-x64.zip"],
                 },
                 AssetMatcher {
                     prefix: "cudart-llama",
+                    include_tag: false,
                     contains: &["win-cuda-12.4-x64.zip"],
                 },
             ],
             LocalLlmRuntimeBackend::Vulkan => vec![AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["win-vulkan-x64.zip"],
             }],
             LocalLlmRuntimeBackend::Cpu => vec![AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["win-cpu-x64.zip"],
             }],
         }
     }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
-        let _ = backend;
-        vec![AssetMatcher {
-            prefix: "llama-",
-            contains: &["win-cpu-arm64.zip"],
-        }]
+        match backend {
+            LocalLlmRuntimeBackend::Vulkan => vec![AssetMatcher {
+                prefix: "llama-",
+                include_tag: true,
+                contains: &["win-vulkan-arm64.zip"],
+            }],
+            _ => vec![AssetMatcher {
+                prefix: "llama-",
+                include_tag: true,
+                contains: &["win-cpu-arm64.zip"],
+            }],
+        }
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -1410,20 +1459,51 @@ fn runtime_asset_matchers(backend: LocalLlmRuntimeBackend) -> Vec<AssetMatcher> 
             LocalLlmRuntimeBackend::Cuda => vec![
                 AssetMatcher {
                     prefix: "llama-",
+                    include_tag: true,
                     contains: &["ubuntu-cuda-12.8-x64.tar.gz"],
                 },
                 AssetMatcher {
                     prefix: "cudart-llama",
+                    include_tag: true,
                     contains: &["ubuntu-cuda-12.8-x64.tar.gz"],
                 },
             ],
             LocalLlmRuntimeBackend::Auto | LocalLlmRuntimeBackend::Vulkan => vec![AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["ubuntu-vulkan-x64.tar.gz"],
             }],
             LocalLlmRuntimeBackend::Cpu => vec![AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["ubuntu-x64.tar.gz"],
+            }],
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        match backend {
+            LocalLlmRuntimeBackend::Cuda => vec![
+                AssetMatcher {
+                    prefix: "llama-",
+                    include_tag: true,
+                    contains: &["ubuntu-cuda-13.5-arm64.tar.gz"],
+                },
+                AssetMatcher {
+                    prefix: "cudart-llama",
+                    include_tag: true,
+                    contains: &["ubuntu-cuda-13.5-arm64.tar.gz"],
+                },
+            ],
+            LocalLlmRuntimeBackend::Auto | LocalLlmRuntimeBackend::Vulkan => vec![AssetMatcher {
+                prefix: "llama-",
+                include_tag: true,
+                contains: &["ubuntu-vulkan-arm64.tar.gz"],
+            }],
+            LocalLlmRuntimeBackend::Cpu => vec![AssetMatcher {
+                prefix: "llama-",
+                include_tag: true,
+                contains: &["ubuntu-arm64.tar.gz"],
             }],
         }
     }
@@ -1432,14 +1512,26 @@ fn runtime_asset_matchers(backend: LocalLlmRuntimeBackend) -> Vec<AssetMatcher> 
         let _ = backend;
         vec![AssetMatcher {
             prefix: "llama-",
-            contains: &["macos-arm64"],
+            include_tag: true,
+            contains: &["macos-arm64.tar.gz"],
+        }]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let _ = backend;
+        vec![AssetMatcher {
+            prefix: "llama-",
+            include_tag: true,
+            contains: &["macos-x64.tar.gz"],
         }]
     }
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "windows", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
     )))]
     {
         let _ = backend;
@@ -1479,23 +1571,49 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
 
     #[cfg(unix)]
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
         let file = File::open(archive_path)?;
         let gz = flate2::read::GzDecoder::new(file);
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries()? {
             let mut entry = entry?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
+            let entry_type = entry.header().entry_type();
             let Ok(path) = entry.path() else {
                 continue;
             };
             let Some(file_name) = path.file_name().map(|n| n.to_os_string()) else {
                 continue;
             };
-            let out_path = dest_dir.join(file_name);
+            let out_path = dest_dir.join(&file_name);
+
+            if entry_type.is_symlink() {
+                // Preserve versioned shared-library symlinks (e.g. `libllama.so.0 -> libllama.so.0.0.x`
+                // or `libggml.0.dylib`) flattened into `dest_dir` so dynamic linking succeeds on
+                // Linux and macOS.
+                if let Ok(Some(target)) = entry.link_name() {
+                    if let Some(target_name) = target.file_name() {
+                        if target_name != file_name {
+                            let _ = fs::remove_file(&out_path);
+                            symlink(target_name, &out_path)?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !entry_type.is_file() {
+                continue;
+            }
+
+            let mode = entry.header().mode().ok();
+            let _ = fs::remove_file(&out_path);
             let mut out_file = File::create(&out_path)?;
             std::io::copy(&mut entry, &mut out_file)?;
+            if let Some(m) = mode {
+                let perm = if m & 0o111 != 0 { 0o755 } else { 0o644 };
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(perm));
+            }
         }
         return Ok(());
     }
@@ -1555,10 +1673,12 @@ mod tests {
         let matchers = vec![
             AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["win-cuda-12.4-x64.zip"],
             },
             AssetMatcher {
                 prefix: "cudart-llama",
+                include_tag: false,
                 contains: &["win-cuda-12.4-x64.zip"],
             },
         ];
@@ -1577,10 +1697,12 @@ mod tests {
         let matchers = vec![
             AssetMatcher {
                 prefix: "llama-",
+                include_tag: true,
                 contains: &["win-cuda-12.4-x64.zip"],
             },
             AssetMatcher {
                 prefix: "cudart-llama",
+                include_tag: false,
                 contains: &["win-cuda-12.4-x64.zip"],
             },
         ];
@@ -1598,5 +1720,108 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn fallback_direct_runtime_assets_handles_linux_and_macos() {
+        let linux_cuda = vec![
+            AssetMatcher {
+                prefix: "llama-",
+                include_tag: true,
+                contains: &["ubuntu-cuda-12.8-x64.tar.gz"],
+            },
+            AssetMatcher {
+                prefix: "cudart-llama",
+                include_tag: true,
+                contains: &["ubuntu-cuda-12.8-x64.tar.gz"],
+            },
+        ];
+        let linux_urls = fallback_direct_runtime_assets("b13171", &linux_cuda);
+        assert_eq!(
+            linux_urls[0].0,
+            "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
+        assert_eq!(
+            linux_urls[1].0,
+            "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
+
+        let macos = vec![AssetMatcher {
+            prefix: "llama-",
+            include_tag: true,
+            contains: &["macos-arm64.tar.gz"],
+        }];
+        let mac_urls = fallback_direct_runtime_assets("b13171", &macos);
+        assert_eq!(mac_urls[0].0, "llama-b13171-bin-macos-arm64.tar.gz");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_preserves_symlinks_and_exec_bit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_path = tmp.path().join("llama-test.tar.gz");
+        {
+            let tar_gz = File::create(&archive_path).unwrap();
+            let enc = GzEncoder::new(tar_gz, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let mut bin_hdr = tar::Header::new_gnu();
+            let bin_bytes = b"#!/bin/sh\necho ok\n";
+            bin_hdr.set_size(bin_bytes.len() as u64);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_cksum();
+            builder
+                .append_data(&mut bin_hdr, "build/bin/llama-server", &bin_bytes[..])
+                .unwrap();
+
+            let mut lib_hdr = tar::Header::new_gnu();
+            let lib_bytes = b"fake-so";
+            lib_hdr.set_size(lib_bytes.len() as u64);
+            lib_hdr.set_mode(0o644);
+            lib_hdr.set_cksum();
+            builder
+                .append_data(&mut lib_hdr, "build/bin/libllama.so.0.0.1", &lib_bytes[..])
+                .unwrap();
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut link_hdr,
+                    "build/bin/libllama.so.0",
+                    "libllama.so.0.0.1",
+                )
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive(&archive_path, &dest).unwrap();
+
+        let extracted_bin = dest.join("llama-server");
+        assert!(extracted_bin.exists());
+        let mode = fs::metadata(&extracted_bin).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "executable bit should be preserved");
+
+        let symlink_path = dest.join("libllama.so.0");
+        assert!(symlink_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_link(&symlink_path).unwrap(),
+            Path::new("libllama.so.0.0.1")
+        );
+        assert_eq!(fs::read(&symlink_path).unwrap(), b"fake-so");
     }
 }

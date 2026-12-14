@@ -18,14 +18,14 @@ Mandy is a cross-platform desktop application built on [Handy](https://github.co
 
 Mandy runs a two-stage pipeline—local speech recognition followed by Stage-2 LLM cleanup—that works with any speech model (Qwen3-ASR, Parakeet, Whisper, Cohere Transcribe 2, Moonshine, etc.). You can configure it under **Settings > Post Process**:
 
-- **Managed `llama-server` sidecar**: Installs `llama-server` (**CUDA 12.4** on Windows x64, **Vulkan** on Linux x64, or **CPU**) and downloads quantized GGUF models directly in the app. You can also point to an external `llama-server`, Ollama, or LM Studio instance.
+- **Managed `llama-server` sidecar**: Installs official `llama.cpp` server binaries across **Windows** (CUDA 12.4, Vulkan, CPU), **Linux** (CUDA 12.8, Vulkan, CPU on x64 and ARM64), and **macOS** (Apple Silicon Metal and Intel) and downloads quantized GGUF models directly in the app. You can also point to an external `llama-server`, Ollama, or LM Studio instance.
 - **Curated models tuned for 8 GB GPUs**:
   - **Qwen3 4B (`Q4_K_M`)**: Balanced cleanup accuracy, self-correction handling, and speed (~2.9 GB VRAM).
   - **Gemma 3 4B Instruct (`Q4_K_M`)**: Strong English prose and on-screen spelling accuracy (~2.9 GB VRAM).
   - **Qwen2.5 3B Instruct (`Q4_K_M`)**: Fast non-thinking model with lower memory footprint (~2.4 GB VRAM).
   - **Qwen3 1.7B (`Q4_K_M`)**: Lightweight option when running games or heavy GPU workloads (~1.5 GB VRAM).
   - Custom `.gguf` files are also supported.
-- **Low-latency memory management**: Starts warming `llama-server` on keypress while you speak, keeps static instructions in the `system` prompt for KV-cache prefix reuse (`cache_prompt: true`), disables thinking tokens, enables Flash Attention + `Q8_0` KV-cache quantization by default, unloads idle models automatically (5 minutes by default), and attaches child processes to a Windows Job Object so VRAM is never leaked on exit.
+- **Low-latency memory management**: Starts warming `llama-server` on keypress while you speak, keeps static instructions in the `system` prompt for KV-cache prefix reuse (`cache_prompt: true`), disables thinking tokens, enables Flash Attention + `Q8_0` KV-cache quantization by default, unloads idle models automatically (5 minutes by default), and terminates child servers cleanly on exit (Windows Job Objects / Linux `PR_SET_PDEATHSIG`) so VRAM is never leaked.
 - **Automatic cleanup on primary shortcut**: Runs Stage-2 cleanup automatically on your main dictation shortcut using the **Smart Dictation Cleanup** prompt.
 
 ### Online Providers and Failover
@@ -39,10 +39,10 @@ When you want higher-capacity cloud models without keeping a local LLM loaded in
 
 Configure these options under **Settings > Post Process > Context & Smart Editing**:
 
-- **Active window and on-screen context**: Captures the active app and window title at keypress and reads a bounded snippet (`<= 600` characters, `<= 120 ms` off-thread via Windows UI Automation) to pick up exact spellings of names, projects, and technical terms visible on screen without delaying audio capture.
-- **Selected-text edit mode**: If text is selected when you press your shortcut, Mandy captures the selection and treats your speech as an editing instruction (such as _"make this shorter"_, _"fix grammar"_, or _"turn into bullet points"_). An optional legacy clipboard (`Ctrl+C`) fallback is available for apps that do not expose UIA text selections, and is automatically blocked inside terminal emulators.
-- **Per-app tone profiles**: Automatically applies **Casual** tone in chat apps, **Formal** in email/docs, and **Technical** in editors/terminals, alongside custom rules you can define by process name or window title.
-- **Privacy denylist and password guards**: Password fields (`IsPassword`) and denylisted apps or private browser windows (1Password, Bitwarden, KeePass, LastPass, Dashlane, Enpass, Proton Pass, Incognito/InPrivate, UAC prompts, etc.) are always excluded from screen and selection reads.
+- **Active window and on-screen context**: Captures the active app and window title at keypress and reads a bounded snippet (`<= 600` characters, `<= 120 ms` off-thread) using native OS accessibility APIs (**Windows UI Automation**, **macOS `NSWorkspace` / `AXUIElement`**, and **Linux Hyprland/Sway/X11 + AT-SPI2**) to pick up exact spellings of names, projects, and technical terms visible on screen without delaying audio capture.
+- **Selected-text edit mode**: If text is selected when you press your shortcut, Mandy captures the selection and treats your speech as an editing instruction (such as _"make this shorter"_, _"fix grammar"_, or _"turn into bullet points"_). An optional legacy clipboard (`Ctrl+C` / `Cmd+C`) fallback is available for apps that do not expose accessibility text selections, and is automatically blocked inside terminal emulators across Windows, macOS, and Linux.
+- **Per-app tone profiles**: Automatically applies **Casual** tone in chat apps, **Formal** in email/docs, and **Technical** in editors/terminals, alongside custom rules you can define by process name, bundle ID, or window title.
+- **Privacy denylist and password guards**: Password fields (`IsPassword` / `AXSecureTextField` / `ATSPI_ROLE_PASSWORD_TEXT`) and denylisted apps or private browser windows (1Password, Bitwarden, KeePass, LastPass, Dashlane, Enpass, Proton Pass, Incognito/InPrivate, UAC prompts, etc.) are always excluded from screen and selection reads.
 
 ### Personal Dictionary and Clipboard Control
 
@@ -53,7 +53,7 @@ Configure these options under **Settings > Post Process > Context & Smart Editin
 
 ### Installation
 
-1. Download the latest Windows installer (`Mandy_*_x64-setup.exe`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
+1. Download the latest installer for Windows (`.exe` / `.msi`), macOS (`.dmg`), or Linux (`.AppImage` / `.deb` / `.rpm`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
 2. Install and launch Mandy, then grant microphone and accessibility permissions if prompted.
 3. Open **Settings > Models** and download a speech model (such as Parakeet Unified English 0.6B, Qwen3-ASR 0.6B, or Whisper).
 4. Open **Settings > Post Process** to install `llama-server` and download a local LLM, or configure a cloud provider.

@@ -1,15 +1,17 @@
-//! Tier 2 active-window, on-screen UI Automation context, per-app style profile
-//! resolution, and selected-text Command/Edit Mode capture.
+//! Tier 2 active-window, on-screen accessibility context, per-app style profile
+//! resolution, and selected-text Command/Edit Mode capture across Windows, Linux, and macOS.
 //!
 //! Designed to stay 100% ASR-agnostic and KV-cache friendly:
-//! - Foreground window handle is snapshotted synchronously at hotkey press (<0.2 ms),
+//! - Foreground window/app info is snapshotted synchronously at hotkey press (<1 ms),
 //!   before any overlay can appear.
-//! - UIA extraction runs off-thread in parallel with audio recording (bounded to
+//! - Native accessibility extraction (Windows UI Automation, macOS AXUIElement,
+//!   Linux AT-SPI2) runs off-thread in parallel with audio recording (bounded to
 //!   <= 120 ms and <= 600 chars of visible context) so keypress->mic latency is 0 ms.
 //! - Dynamic context is injected into the `user` message (not `system`) so local
 //!   `llama-server` keeps ~95% KV-cache prefix hits across dictations.
-//! - Strict guardrails: password fields (`CurrentIsPassword`), privacy-denylisted apps
-//!   (password managers, incognito/InPrivate windows), and terminals (never sent Ctrl+C).
+//! - Strict guardrails: password fields (`CurrentIsPassword` / `AXSecureTextField` /
+//!   `ATSPI_ROLE_PASSWORD_TEXT`), privacy-denylisted apps (password managers,
+//!   incognito/InPrivate windows), and terminals (never sent synthetic Ctrl+C / Cmd+C).
 
 use crate::settings::{AppCategory, ContextConfig, ToneStyle};
 use serde::{Deserialize, Serialize};
@@ -21,14 +23,15 @@ use std::time::Duration;
 const MAX_SCREEN_CONTEXT_CHARS: usize = 600;
 const MAX_SELECTED_TEXT_CHARS: usize = 4000;
 const MAX_WINDOW_TITLE_CHARS: usize = 160;
-#[cfg(windows)]
-const UIA_BUDGET_MS: u64 = 120;
-#[cfg(windows)]
-const UIA_MAX_NODES: usize = 28;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+const A11Y_BUDGET_MS: u64 = 120;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+const A11Y_MAX_NODES: usize = 28;
 
-/// Built-in terminal process names (lowercase) that MUST NEVER receive synthetic Ctrl+C
-/// during clipboard selection capture (sending Ctrl+C to a terminal sends SIGINT).
+/// Built-in terminal process names / WM classes / bundle IDs (lowercase) that MUST NEVER
+/// receive synthetic Ctrl+C / Cmd+C during clipboard selection capture (would send SIGINT).
 const TERMINAL_PROCESSES: &[&str] = &[
+    // Windows
     "windowsterminal.exe",
     "wt.exe",
     "powershell.exe",
@@ -46,6 +49,52 @@ const TERMINAL_PROCESSES: &[&str] = &[
     "git-bash.exe",
     "bash.exe",
     "wsl.exe",
+    // Linux & macOS process names, WM classes, and bundle identifiers
+    "alacritty",
+    "kitty",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "wezterm",
+    "wezterm-gui",
+    "org.wezfurlong.wezterm",
+    "foot",
+    "footclient",
+    "konsole",
+    "org.kde.konsole",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "org.gnome.terminal",
+    "org.gnome.console",
+    "kgx",
+    "ptyxis",
+    "org.gnome.ptyxis",
+    "tilix",
+    "terminator",
+    "xfce4-terminal",
+    "mate-terminal",
+    "lxterminal",
+    "qterminal",
+    "sakura",
+    "urxvt",
+    "rxvt",
+    "xterm",
+    "st",
+    "rio",
+    "warp",
+    "warp-terminal",
+    "dev.warp.warp-stable",
+    "hyper",
+    "tabby",
+    "terminal",
+    "com.apple.terminal",
+    "iterm",
+    "iterm2",
+    "com.googlecode.iterm2",
+    "bash",
+    "zsh",
+    "fish",
+    "pwsh",
+    "tmux",
 ];
 
 /// Captured desktop context for a single dictation session.
@@ -80,10 +129,30 @@ impl ContextCapture {
 }
 
 /// Platform-opaque snapshot of the active foreground window taken synchronously at keypress.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ForegroundSnapshot {
     #[cfg(windows)]
     hwnd_raw: isize,
+    #[cfg(target_os = "linux")]
+    linux_window: Option<LinuxWindowInfo>,
+    #[cfg(target_os = "macos")]
+    macos_app: Option<MacosAppSnapshot>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+struct LinuxWindowInfo {
+    app_name: String,
+    window_title: String,
+    pid: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Default)]
+struct MacosAppSnapshot {
+    pid: i32,
+    app_name: String,
+    bundle_id: String,
 }
 
 /// Thread-safe per-recording-session store holding in-flight or completed context captures.
@@ -156,7 +225,7 @@ impl SessionContextStore {
     }
 }
 
-/// Snapshot the foreground window handle synchronously (<0.2 ms on Windows).
+/// Snapshot the foreground window/application synchronously (<1 ms) before overlays appear.
 pub fn capture_foreground_handle() -> ForegroundSnapshot {
     #[cfg(windows)]
     {
@@ -166,7 +235,19 @@ pub fn capture_foreground_handle() -> ForegroundSnapshot {
             hwnd_raw: hwnd.0 as isize,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        ForegroundSnapshot {
+            linux_window: capture_active_window_linux_fast(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ForegroundSnapshot {
+            macos_app: capture_frontmost_app_macos(),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         ForegroundSnapshot {}
     }
@@ -218,9 +299,14 @@ pub fn inspect_current_context(
     capture_for_snapshot(snapshot, config, app_handle)
 }
 
-/// Classify a desktop app into a high-level category from its executable name and window title.
+/// Classify a desktop app into a high-level category from its executable name / WM class /
+/// macOS bundle ID and window title.
 pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
-    let app = app_name.to_lowercase();
+    let app = app_name.trim().to_lowercase();
+    let app_stem = app
+        .strip_suffix(".exe")
+        .or_else(|| app.strip_suffix(".app"))
+        .unwrap_or(&app);
     let title = window_title.to_lowercase();
 
     // Code / developer environments & terminals
@@ -228,24 +314,37 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
         &app,
         &[
             "code.exe",
-            "code - insiders.exe",
-            "cursor.exe",
-            "windsurf.exe",
+            "code - insiders",
+            "code-oss",
+            "vscodium",
+            "visual studio code",
+            "com.microsoft.vscode",
+            "cursor",
+            "windsurf",
             "t3 code",
-            "zed.exe",
-            "idea64.exe",
+            "t3code",
+            "com.t3tools.t3code",
+            "zed",
+            "dev.zed.zed",
+            "xcode",
+            "com.apple.dt.xcode",
+            "idea64",
+            "intellij",
             "pycharm",
             "clion",
             "rustrover",
             "webstorm",
             "goland",
             "rider",
-            "devenv.exe",
-            "sublime_text.exe",
+            "devenv",
+            "sublime_text",
+            "sublime text",
             "nvim",
+            "neovide",
             "antigravity",
         ],
-    ) || is_terminal_app(&app)
+    ) || app_stem == "code"
+        || is_terminal_app(&app)
     {
         return AppCategory::Code;
     }
@@ -254,18 +353,21 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
     if matches_any(
         &app,
         &[
-            "slack.exe",
-            "discord.exe",
+            "slack",
+            "discord",
+            "vesktop",
             "whatsapp",
-            "telegram.exe",
-            "ms-teams.exe",
-            "teams.exe",
-            "signal.exe",
+            "telegram",
+            "ms-teams",
+            "teams",
+            "signal",
             "messenger",
-            "element.exe",
-            "zulip.exe",
+            "element",
+            "zulip",
+            "com.apple.mobilesms",
         ],
-    ) {
+    ) || app_stem == "messages"
+    {
         return AppCategory::Chat;
     }
 
@@ -273,14 +375,19 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
     if matches_any(
         &app,
         &[
-            "outlook.exe",
+            "outlook",
             "olk.exe",
-            "thunderbird.exe",
-            "mailspring.exe",
+            "thunderbird",
+            "mailspring",
             "superhuman",
             "sparkdesktop",
+            "geary",
+            "evolution",
+            "com.apple.mail",
+            "apple mail",
         ],
-    ) {
+    ) || app_stem == "mail"
+    {
         return AppCategory::Email;
     }
 
@@ -288,17 +395,29 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
     if matches_any(
         &app,
         &[
-            "winword.exe",
-            "notion.exe",
-            "obsidian.exe",
-            "onenote.exe",
-            "notepad.exe",
-            "notepad++.exe",
-            "typora.exe",
-            "logseq.exe",
-            "linear.exe",
+            "winword",
+            "microsoft word",
+            "notion",
+            "obsidian",
+            "onenote",
+            "notepad",
+            "typora",
+            "logseq",
+            "linear",
+            "libreoffice",
+            "soffice",
+            "com.apple.iwork.pages",
+            "com.apple.notes",
+            "com.apple.textedit",
+            "textedit",
+            "gedit",
+            "kate",
+            "mousepad",
+            "gnome-text-editor",
         ],
-    ) {
+    ) || app_stem == "pages"
+        || app_stem == "notes"
+    {
         return AppCategory::Docs;
     }
 
@@ -306,14 +425,19 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
     if matches_any(
         &app,
         &[
-            "chrome.exe",
-            "msedge.exe",
-            "brave.exe",
-            "firefox.exe",
-            "zen.exe",
-            "arc.exe",
-            "opera.exe",
-            "vivaldi.exe",
+            "chrome",
+            "chromium",
+            "msedge",
+            "microsoft edge",
+            "brave",
+            "firefox",
+            "librewolf",
+            "zen",
+            "safari",
+            "arc",
+            "opera",
+            "vivaldi",
+            "epiphany",
         ],
     ) {
         if matches_any(
@@ -369,10 +493,18 @@ pub fn classify_app(app_name: &str, window_title: &str) -> AppCategory {
     AppCategory::Default
 }
 
-/// Returns true if `app_name` (process filename) is a known terminal emulator.
+/// Returns true if `app_name` (process filename, WM class, or bundle ID) is a known terminal emulator.
 pub fn is_terminal_app(app_name: &str) -> bool {
     let lower = app_name.trim().to_lowercase();
-    TERMINAL_PROCESSES.iter().any(|t| lower == *t)
+    if TERMINAL_PROCESSES.iter().any(|t| lower == *t) {
+        return true;
+    }
+    if let Some(stem) = lower.strip_suffix(".app") {
+        if TERMINAL_PROCESSES.iter().any(|t| stem == *t) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true if `app_name` or `window_title` matches any entry in `privacy_denylist`.
@@ -679,7 +811,7 @@ fn capture_for_snapshot(
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         } {
             let started = Instant::now();
-            let deadline = Duration::from_millis(UIA_BUDGET_MS);
+            let deadline = Duration::from_millis(A11Y_BUDGET_MS);
 
             if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
                 // Never read password inputs!
@@ -765,7 +897,7 @@ fn capture_for_snapshot(
 
                             // Walk up 3 parent levels and inspect immediate siblings/children's Name/Value
                             for _depth in 0..3 {
-                                if visited >= UIA_MAX_NODES || started.elapsed() >= deadline {
+                                if visited >= A11Y_MAX_NODES || started.elapsed() >= deadline {
                                     break;
                                 }
                                 let Some(node) = current.take() else {
@@ -776,7 +908,7 @@ fn capture_for_snapshot(
                                     if let Ok(mut child) = unsafe { walker.GetFirstChildElement(p) }
                                     {
                                         loop {
-                                            if visited >= UIA_MAX_NODES
+                                            if visited >= A11Y_MAX_NODES
                                                 || started.elapsed() >= deadline
                                             {
                                                 break;
@@ -944,7 +1076,1452 @@ fn try_clipboard_selection_fallback_windows(app: &tauri::AppHandle) -> Option<St
     copied
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+const ATSPI_STATE_ACTIVE: u32 = 1;
+#[cfg(target_os = "linux")]
+const ATSPI_STATE_FOCUSED: u32 = 12;
+#[cfg(target_os = "linux")]
+const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
+
+#[cfg(target_os = "linux")]
+fn atspi_has_state(states: &[u32], bit: u32) -> bool {
+    let word_idx = (bit / 32) as usize;
+    let bit_idx = bit % 32;
+    states
+        .get(word_idx)
+        .is_some_and(|word| (word & (1u32 << bit_idx)) != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hyprland_active_window_json(raw: &str) -> Option<LinuxWindowInfo> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let class = v
+        .get("class")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v.get("initialClass").and_then(|s| s.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = v
+        .get("title")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| v.get("initialTitle").and_then(|s| s.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let pid = v
+        .get("pid")
+        .and_then(|p| p.as_i64())
+        .filter(|&p| p > 0)
+        .map(|p| p as u32);
+    if class.is_empty() && title.is_empty() && pid.is_none() {
+        return None;
+    }
+    let app_name = if !class.is_empty() {
+        class
+    } else if let Some(p) = pid {
+        read_proc_comm(p).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Some(LinuxWindowInfo {
+        app_name,
+        window_title: title,
+        pid,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_focused_sway_node(node: &serde_json::Value) -> Option<LinuxWindowInfo> {
+    if node.get("focused").and_then(|f| f.as_bool()) == Some(true)
+        && node.get("type").and_then(|t| t.as_str()) != Some("workspace")
+    {
+        let app_id = node
+            .get("app_id")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                node.get("window_properties")
+                    .and_then(|wp| wp.get("class"))
+                    .and_then(|s| s.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = node
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let pid = node
+            .get("pid")
+            .and_then(|p| p.as_i64())
+            .filter(|&p| p > 0)
+            .map(|p| p as u32);
+        let app_name = if !app_id.is_empty() {
+            app_id
+        } else if let Some(p) = pid {
+            read_proc_comm(p).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !app_name.is_empty() || !title.is_empty() {
+            return Some(LinuxWindowInfo {
+                app_name,
+                window_title: title,
+                pid,
+            });
+        }
+    }
+
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(|c| c.as_array()) {
+            for child in children {
+                if let Some(found) = find_focused_sway_node(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn capture_active_window_hyprland_socket() -> Option<LinuxWindowInfo> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    if sig.trim().is_empty() {
+        return None;
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let candidates = [
+        format!("{runtime_dir}/hypr/{sig}/.socket.sock"),
+        format!("/tmp/hypr/{sig}/.socket.sock"),
+    ];
+    for path in candidates {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(40)));
+            if stream.write_all(b"j/activewindow").is_ok() {
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() {
+                    if let Some(info) = parse_hyprland_active_window_json(&buf) {
+                        return Some(info);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                child.stdout.take()?.read_to_string(&mut out).ok()?;
+                return Some(out);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_active_window_sway_or_i3() -> Option<LinuxWindowInfo> {
+    let tool = if std::env::var_os("SWAYSOCK").is_some() {
+        "swaymsg"
+    } else if std::env::var_os("I3SOCK").is_some() {
+        "i3-msg"
+    } else {
+        return None;
+    };
+    let out = run_command_with_timeout(tool, &["-t", "get_tree"], Duration::from_millis(75))?;
+    let root: serde_json::Value = serde_json::from_str(&out).ok()?;
+    find_focused_sway_node(&root)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_active_window_x11() -> Option<LinuxWindowInfo> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+    if std::env::var_os("DISPLAY").is_none() {
+        return None;
+    }
+
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+
+    let net_active = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let active_reply = conn
+        .get_property(false, root, net_active, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let win = active_reply.value32()?.next().filter(|&w| w != 0)?;
+
+    // Title: prefer UTF-8 _NET_WM_NAME, fall back to WM_NAME
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let utf8_string = conn
+        .intern_atom(false, b"UTF8_STRING")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+
+    let mut window_title = conn
+        .get_property(false, win, net_wm_name, utf8_string, 0, 512)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| String::from_utf8_lossy(&r.value).trim().to_string())
+        .unwrap_or_default();
+
+    if window_title.is_empty() {
+        window_title = conn
+            .get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 512)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).trim().to_string())
+            .unwrap_or_default();
+    }
+
+    // PID from _NET_WM_PID
+    let pid = conn
+        .intern_atom(false, b"_NET_WM_PID")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|atom_reply| {
+            conn.get_property(false, win, atom_reply.atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()?
+                .next()
+        })
+        .filter(|&p| p > 0);
+
+    // App name from WM_CLASS (second NUL-separated string is class, first is instance)
+    let mut app_name = conn
+        .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| {
+            let parts: Vec<String> = r
+                .value
+                .split(|&b| b == 0)
+                .map(|s| String::from_utf8_lossy(s).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            parts
+                .get(1)
+                .or_else(|| parts.first())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+
+    if app_name.is_empty() {
+        if let Some(p) = pid {
+            app_name = read_proc_comm(p).unwrap_or_default();
+        }
+    }
+
+    if app_name.is_empty() && window_title.is_empty() {
+        return None;
+    }
+
+    Some(LinuxWindowInfo {
+        app_name,
+        window_title,
+        pid,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn capture_active_window_linux_fast() -> Option<LinuxWindowInfo> {
+    if let Some(info) = capture_active_window_hyprland_socket() {
+        return Some(info);
+    }
+    // Only probe X11 synchronously on pure X11 sessions (on Wayland, XWayland's
+    // _NET_ACTIVE_WINDOW may lag or reflect an older XWayland window instead of the
+    // native Wayland window).
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return capture_active_window_x11();
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct AtspiProbeResult {
+    fallback_app_name: Option<String>,
+    fallback_window_title: Option<String>,
+    screen_context: Option<String>,
+    selected_text: Option<String>,
+    password_focused: bool,
+    redacted_for_privacy: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn atspi_get_string_prop(
+    conn: &zbus::blocking::Connection,
+    bus: &str,
+    path: &str,
+    iface: &str,
+    prop: &str,
+) -> Option<String> {
+    let msg = conn
+        .call_method(
+            Some(bus),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, prop),
+        )
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = msg.body().deserialize().ok()?;
+    String::try_from(val).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn atspi_get_children(
+    conn: &zbus::blocking::Connection,
+    bus: &str,
+    path: &str,
+) -> Vec<(String, String)> {
+    let Ok(msg) = conn.call_method(
+        Some(bus),
+        path,
+        Some("org.a11y.atspi.Accessible"),
+        "GetChildren",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(children) = msg
+        .body()
+        .deserialize::<Vec<(String, zbus::zvariant::OwnedObjectPath)>>()
+    else {
+        return Vec::new();
+    };
+    children
+        .into_iter()
+        .map(|(b, p)| (b, p.to_string()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn atspi_get_state(conn: &zbus::blocking::Connection, bus: &str, path: &str) -> Vec<u32> {
+    conn.call_method(
+        Some(bus),
+        path,
+        Some("org.a11y.atspi.Accessible"),
+        "GetState",
+        &(),
+    )
+    .ok()
+    .and_then(|m| m.body().deserialize::<Vec<u32>>().ok())
+    .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn atspi_get_role(conn: &zbus::blocking::Connection, bus: &str, path: &str) -> Option<u32> {
+    conn.call_method(
+        Some(bus),
+        path,
+        Some("org.a11y.atspi.Accessible"),
+        "GetRole",
+        &(),
+    )
+    .ok()
+    .and_then(|m| m.body().deserialize::<u32>().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn atspi_read_text_and_selection(
+    conn: &zbus::blocking::Connection,
+    bus: &str,
+    path: &str,
+    want_selection: bool,
+    want_screen_text: bool,
+) -> (Option<String>, Option<String>) {
+    let mut selected_text = None;
+    let mut screen_context = None;
+
+    if want_selection {
+        if let Ok(msg) = conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Text"),
+            "GetNSelections",
+            &(),
+        ) {
+            if let Ok(n) = msg.body().deserialize::<i32>() {
+                let mut parts = Vec::new();
+                for i in 0..n.clamp(0, 4) {
+                    if let Ok(sel_msg) = conn.call_method(
+                        Some(bus),
+                        path,
+                        Some("org.a11y.atspi.Text"),
+                        "GetSelection",
+                        &(i,),
+                    ) {
+                        if let Ok((start, end)) = sel_msg.body().deserialize::<(i32, i32)>() {
+                            if end > start {
+                                let clamped_end =
+                                    end.min(start.saturating_add(MAX_SELECTED_TEXT_CHARS as i32));
+                                if let Ok(txt_msg) = conn.call_method(
+                                    Some(bus),
+                                    path,
+                                    Some("org.a11y.atspi.Text"),
+                                    "GetText",
+                                    &(start, clamped_end),
+                                ) {
+                                    if let Ok(s) = txt_msg.body().deserialize::<String>() {
+                                        if !s.trim().is_empty() {
+                                            parts.push(s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let joined = parts.join("\n");
+                if !joined.trim().is_empty() {
+                    selected_text = Some(truncate_chars(joined.trim(), MAX_SELECTED_TEXT_CHARS));
+                }
+            }
+        }
+    }
+
+    if want_screen_text {
+        if let Ok(txt_msg) = conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Text"),
+            "GetText",
+            &(0i32, 1200i32),
+        ) {
+            if let Ok(raw) = txt_msg.body().deserialize::<String>() {
+                screen_context = normalize_snippet(&raw, MAX_SCREEN_CONTEXT_CHARS);
+            }
+        }
+    }
+
+    (selected_text, screen_context)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_atspi_linux(
+    known_app_name: &str,
+    known_window_title: &str,
+    target_pid: Option<u32>,
+    config: &ContextConfig,
+    deadline: std::time::Instant,
+) -> AtspiProbeResult {
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    let mut result = AtspiProbeResult::default();
+    if Instant::now() >= deadline {
+        return result;
+    }
+
+    let Ok(session) = zbus::blocking::Connection::session() else {
+        return result;
+    };
+    let Ok(addr_msg) = session.call_method(
+        Some("org.a11y.Bus"),
+        "/org/a11y/bus",
+        Some("org.a11y.Bus"),
+        "GetAddress",
+        &(),
+    ) else {
+        return result;
+    };
+    let Ok(atspi_addr) = addr_msg.body().deserialize::<String>() else {
+        return result;
+    };
+    if atspi_addr.trim().is_empty() {
+        return result;
+    }
+
+    let Ok(builder) = zbus::blocking::connection::Builder::address(atspi_addr.as_str()) else {
+        return result;
+    };
+    let Ok(a11y_conn) = builder.build() else {
+        return result;
+    };
+
+    let apps = atspi_get_children(
+        &a11y_conn,
+        "org.a11y.atspi.Registry",
+        "/org/a11y/atspi/accessible/root",
+    );
+    if apps.is_empty() {
+        return result;
+    }
+
+    let known_app_lower = known_app_name.trim().to_lowercase();
+
+    // Rank registered accessible apps: exact PID match first, then app name match, then others.
+    let mut ranked: Vec<(u8, String, String, String)> = Vec::new();
+    for (bus, path) in apps {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let app_pid = a11y_conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &(bus.as_str(),),
+            )
+            .ok()
+            .and_then(|m| m.body().deserialize::<u32>().ok());
+        let name =
+            atspi_get_string_prop(&a11y_conn, &bus, &path, "org.a11y.atspi.Accessible", "Name")
+                .unwrap_or_default();
+        let name_lower = name.to_lowercase();
+
+        let priority = if target_pid.is_some() && app_pid == target_pid {
+            0
+        } else if !known_app_lower.is_empty()
+            && !name_lower.is_empty()
+            && (name_lower.contains(&known_app_lower) || known_app_lower.contains(&name_lower))
+        {
+            1
+        } else {
+            2
+        };
+        ranked.push((priority, bus, path, name));
+    }
+    ranked.sort_by_key(|(prio, _, _, _)| *prio);
+
+    // Find active top-level window across ranked apps.
+    let mut target_window: Option<(String, String, String, String)> = None;
+    for (prio, bus, path, app_label) in &ranked {
+        if Instant::now() >= deadline {
+            break;
+        }
+        // If we already know the active app/PID from Hyprland/Sway/X11 and didn't match it
+        // in AT-SPI2, don't mistakenly scrape an unrelated background tray app's inactive window.
+        if *prio == 2 && (!known_app_lower.is_empty() || target_pid.is_some()) {
+            // Only accept a prio-2 app if one of its windows explicitly reports ATSPI_STATE_ACTIVE.
+        }
+        let windows = atspi_get_children(&a11y_conn, bus, path);
+        let mut active_match: Option<(String, String, String)> = None;
+        for (w_bus, w_path) in &windows {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let states = atspi_get_state(&a11y_conn, w_bus, w_path);
+            if atspi_has_state(&states, ATSPI_STATE_ACTIVE) {
+                let w_title = atspi_get_string_prop(
+                    &a11y_conn,
+                    w_bus,
+                    w_path,
+                    "org.a11y.atspi.Accessible",
+                    "Name",
+                )
+                .unwrap_or_default();
+                active_match = Some((w_bus.clone(), w_path.clone(), w_title));
+                break;
+            }
+        }
+        if let Some((w_bus, w_path, w_title)) = active_match {
+            target_window = Some((w_bus, w_path, app_label.clone(), w_title));
+            break;
+        }
+        if *prio == 0 {
+            if let Some((w_bus, w_path)) = windows.first() {
+                let w_title = atspi_get_string_prop(
+                    &a11y_conn,
+                    w_bus,
+                    w_path,
+                    "org.a11y.atspi.Accessible",
+                    "Name",
+                )
+                .unwrap_or_default();
+                target_window = Some((w_bus.clone(), w_path.clone(), app_label.clone(), w_title));
+                break;
+            }
+        }
+    }
+
+    let Some((win_bus, win_path, atspi_app_name, atspi_win_title)) = target_window else {
+        return result;
+    };
+
+    if known_app_name.is_empty() && !atspi_app_name.is_empty() {
+        result.fallback_app_name = Some(atspi_app_name.clone());
+    }
+    if known_window_title.is_empty() && !atspi_win_title.is_empty() {
+        result.fallback_window_title = Some(atspi_win_title.clone());
+    }
+
+    let eff_app = if known_app_name.is_empty() {
+        atspi_app_name.as_str()
+    } else {
+        known_app_name
+    };
+    let eff_title = if known_window_title.is_empty() {
+        atspi_win_title.as_str()
+    } else {
+        known_window_title
+    };
+    if is_privacy_redacted(eff_app, eff_title, &config.privacy_denylist) {
+        result.redacted_for_privacy = true;
+        return result;
+    }
+
+    if !config.screen_context_enabled && !config.command_mode_enabled {
+        return result;
+    }
+
+    // Bounded BFS inside the active window to find focused control + visible text.
+    let mut queue: VecDeque<(String, String, u8)> = VecDeque::new();
+    queue.push_back((win_bus, win_path, 0));
+    let mut visited = 0usize;
+    let mut collected_snippets: Vec<String> = Vec::new();
+
+    while let Some((bus, path, depth)) = queue.pop_front() {
+        if visited >= A11Y_MAX_NODES || Instant::now() >= deadline {
+            break;
+        }
+        visited += 1;
+
+        let role = atspi_get_role(&a11y_conn, &bus, &path);
+        let is_password = role == Some(ATSPI_ROLE_PASSWORD_TEXT);
+        let states = atspi_get_state(&a11y_conn, &bus, &path);
+        let is_focused = atspi_has_state(&states, ATSPI_STATE_FOCUSED);
+
+        if is_password {
+            if is_focused {
+                result.password_focused = true;
+                return result;
+            }
+            // Never inspect or descend into password elements.
+            continue;
+        }
+
+        if is_focused {
+            let (sel, focused_text) = atspi_read_text_and_selection(
+                &a11y_conn,
+                &bus,
+                &path,
+                config.command_mode_enabled,
+                config.screen_context_enabled,
+            );
+            result.selected_text = sel;
+            if let Some(txt) = focused_text {
+                collected_snippets.insert(0, txt);
+            }
+            if result.selected_text.is_some()
+                && (!config.screen_context_enabled
+                    || collected_snippets
+                        .first()
+                        .map(|s| s.len() >= 200)
+                        .unwrap_or(false))
+            {
+                break;
+            }
+        } else if config.screen_context_enabled && depth > 0 {
+            if let Some(label) =
+                atspi_get_string_prop(&a11y_conn, &bus, &path, "org.a11y.atspi.Accessible", "Name")
+            {
+                let trimmed = label.trim();
+                if trimmed.len() >= 3 && !collected_snippets.iter().any(|c| c == trimmed) {
+                    collected_snippets.push(trimmed.to_string());
+                }
+            }
+        }
+
+        if depth < 6 && visited < A11Y_MAX_NODES && Instant::now() < deadline {
+            let children = atspi_get_children(&a11y_conn, &bus, &path);
+            for (c_bus, c_path) in children.into_iter().take(12) {
+                queue.push_back((c_bus, c_path, depth + 1));
+            }
+        }
+    }
+
+    if config.screen_context_enabled && !collected_snippets.is_empty() {
+        let joined = collected_snippets.join(" | ");
+        result.screen_context = normalize_snippet(&joined, MAX_SCREEN_CONTEXT_CHARS);
+    }
+
+    result
+}
+
+/// Safe Linux clipboard selection fallback: snapshots clipboard text, sends Ctrl+C via Enigo,
+/// checks whether the clipboard text actually changed (leaving non-text clipboards untouched
+/// if nothing was highlighted), and restores the previous clipboard text.
+#[cfg(target_os = "linux")]
+fn try_clipboard_selection_fallback_linux(app: &tauri::AppHandle) -> Option<String> {
+    use enigo::{Direction, Key, Keyboard};
+    use tauri::Manager;
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+
+    let clipboard = app.clipboard();
+    let original_text = clipboard.read_text().ok();
+
+    let app_clone = app.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    if app
+        .run_on_main_thread(move || {
+            let res = (|| {
+                let enigo_state = app_clone
+                    .try_state::<crate::input::EnigoState>()
+                    .ok_or_else(|| "Enigo state unavailable".to_string())?;
+                let mut enigo = enigo_state
+                    .0
+                    .lock()
+                    .map_err(|e| format!("Enigo lock failed: {e}"))?;
+                enigo
+                    .key(Key::Control, Direction::Press)
+                    .map_err(|e| e.to_string())?;
+                let click_res = enigo
+                    .key(Key::Unicode('c'), Direction::Click)
+                    .map_err(|e| e.to_string());
+                let _ = enigo.key(Key::Control, Direction::Release);
+                click_res
+            })();
+            let _ = tx.send(res);
+        })
+        .is_err()
+    {
+        return None;
+    }
+
+    if rx.recv_timeout(Duration::from_millis(120)).ok()?.is_err() {
+        return None;
+    }
+
+    std::thread::sleep(Duration::from_millis(65));
+    let after_text = clipboard.read_text().ok();
+    if after_text == original_text {
+        return None;
+    }
+
+    let copied = after_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&s, MAX_SELECTED_TEXT_CHARS));
+
+    if let Some(prev) = original_text {
+        let _ = clipboard.write_text(prev);
+    }
+
+    copied
+}
+
+#[cfg(target_os = "linux")]
+fn capture_for_snapshot(
+    snapshot: ForegroundSnapshot,
+    config: &ContextConfig,
+    app_handle: Option<&tauri::AppHandle>,
+) -> ContextCapture {
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(A11Y_BUDGET_MS);
+
+    let win_info = snapshot
+        .linux_window
+        .or_else(capture_active_window_hyprland_socket)
+        .or_else(|| {
+            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                run_command_with_timeout(
+                    "hyprctl",
+                    &["activewindow", "-j"],
+                    Duration::from_millis(60),
+                )
+                .and_then(|out| parse_hyprland_active_window_json(&out))
+            } else {
+                None
+            }
+        })
+        .or_else(capture_active_window_sway_or_i3)
+        .or_else(capture_active_window_x11)
+        .unwrap_or_default();
+
+    let mut app_name = win_info.app_name;
+    let mut window_title = win_info.window_title;
+    let mut is_terminal = is_terminal_app(&app_name);
+
+    // Privacy denylist check BEFORE touching AT-SPI2 or clipboard.
+    if (!app_name.is_empty() || !window_title.is_empty())
+        && is_privacy_redacted(&app_name, &window_title, &config.privacy_denylist)
+    {
+        return ContextCapture {
+            app_name: String::new(),
+            window_title: String::new(),
+            category: AppCategory::Default,
+            resolved_tone: ToneStyle::Balanced,
+            resolved_profile_name: None,
+            resolved_custom_instructions: None,
+            screen_context: None,
+            selected_text: None,
+            redacted_for_privacy: true,
+            is_terminal,
+        };
+    }
+
+    let mut screen_context: Option<String> = None;
+    let mut selected_text: Option<String> = None;
+
+    if config.screen_context_enabled || config.command_mode_enabled || app_name.is_empty() {
+        let atspi = probe_atspi_linux(&app_name, &window_title, win_info.pid, config, deadline);
+        if atspi.password_focused || atspi.redacted_for_privacy {
+            return ContextCapture {
+                app_name: String::new(),
+                window_title: String::new(),
+                category: AppCategory::Default,
+                resolved_tone: ToneStyle::Balanced,
+                resolved_profile_name: None,
+                resolved_custom_instructions: None,
+                screen_context: None,
+                selected_text: None,
+                redacted_for_privacy: true,
+                is_terminal,
+            };
+        }
+        if app_name.is_empty() {
+            if let Some(fallback_app) = atspi.fallback_app_name {
+                app_name = fallback_app;
+                is_terminal = is_terminal_app(&app_name);
+            }
+        }
+        if window_title.is_empty() {
+            if let Some(fallback_title) = atspi.fallback_window_title {
+                window_title = fallback_title;
+            }
+        }
+        screen_context = atspi.screen_context;
+        selected_text = atspi.selected_text;
+    }
+
+    if app_name.is_empty()
+        && window_title.is_empty()
+        && screen_context.is_none()
+        && selected_text.is_none()
+    {
+        return ContextCapture::empty();
+    }
+
+    let category = classify_app(&app_name, &window_title);
+    let (resolved_tone, resolved_profile_name, resolved_custom_instructions) =
+        resolve_style_profile(&app_name, &window_title, category, config);
+
+    if config.command_mode_enabled
+        && config.clipboard_selection_fallback
+        && selected_text.is_none()
+        && !is_terminal
+    {
+        if let Some(app) = app_handle {
+            selected_text = try_clipboard_selection_fallback_linux(app);
+        }
+    }
+
+    ContextCapture {
+        app_name: if config.active_window_enabled {
+            app_name
+        } else {
+            String::new()
+        },
+        window_title: if config.active_window_enabled {
+            truncate_chars(&window_title, MAX_WINDOW_TITLE_CHARS)
+        } else {
+            String::new()
+        },
+        category,
+        resolved_tone,
+        resolved_profile_name,
+        resolved_custom_instructions,
+        screen_context: if config.screen_context_enabled {
+            screen_context
+        } else {
+            None
+        },
+        selected_text: if config.command_mode_enabled {
+            selected_text
+        } else {
+            None
+        },
+        redacted_for_privacy: false,
+        is_terminal,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_a11y {
+    use std::ffi::{c_char, c_void, CStr};
+
+    pub type CFTypeRef = *const c_void;
+    pub type CFStringRef = *const c_void;
+    pub type CFArrayRef = *const c_void;
+    pub type CFAllocatorRef = *const c_void;
+    pub type CFIndex = isize;
+    pub type CFTypeID = usize;
+    pub type AXUIElementRef = CFTypeRef;
+    pub type AXError = i32;
+
+    pub const K_AX_ERROR_SUCCESS: AXError = 0;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFArrayGetTypeID() -> CFTypeID;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        fn AXUIElementGetTypeID() -> CFTypeID;
+        fn AXUIElementCopyAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementSetMessagingTimeout(
+            element: AXUIElementRef,
+            timeout_in_seconds: f32,
+        ) -> AXError;
+    }
+
+    /// RAII wrapper for owned CoreFoundation / AXUIElement references returned by Create/Copy APIs.
+    pub struct CfOwned(CFTypeRef);
+
+    impl CfOwned {
+        pub fn new(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        pub fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    pub fn is_trusted() -> bool {
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    pub fn create_app_element(pid: i32) -> Option<CfOwned> {
+        let elem = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })?;
+        // Keep IPC calls bounded so an unresponsive app never stalls context capture.
+        unsafe {
+            AXUIElementSetMessagingTimeout(elem.as_ptr(), 0.08);
+        }
+        Some(elem)
+    }
+
+    fn make_cf_string(s: &str) -> Option<CfOwned> {
+        CfOwned::new(unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        })
+    }
+
+    fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        unsafe {
+            if CFGetTypeID(cf) != CFStringGetTypeID() {
+                return None;
+            }
+            let len = CFStringGetLength(cf);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max_size <= 0 || max_size > 1_048_576 {
+                return None;
+            }
+            let mut buf = vec![0u8; max_size as usize];
+            if CFStringGetCString(
+                cf,
+                buf.as_mut_ptr() as *mut c_char,
+                max_size,
+                K_CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            let cstr = CStr::from_ptr(buf.as_ptr() as *const c_char);
+            Some(cstr.to_string_lossy().into_owned())
+        }
+    }
+
+    pub fn copy_attribute(element: AXUIElementRef, attr_name: &str) -> Option<CfOwned> {
+        if element.is_null() {
+            return None;
+        }
+        let cf_attr = make_cf_string(attr_name)?;
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(element, cf_attr.as_ptr(), &mut out) };
+        if err == K_AX_ERROR_SUCCESS {
+            CfOwned::new(out)
+        } else {
+            None
+        }
+    }
+
+    pub fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Option<String> {
+        let val = copy_attribute(element, attr_name)?;
+        cf_string_to_rust(val.as_ptr())
+    }
+
+    pub fn copy_element_attr(element: AXUIElementRef, attr_name: &str) -> Option<CfOwned> {
+        let val = copy_attribute(element, attr_name)?;
+        let is_ax = unsafe { CFGetTypeID(val.as_ptr()) == AXUIElementGetTypeID() };
+        if is_ax {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_secure_field(element: AXUIElementRef) -> bool {
+        let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+        if role == "AXSecureTextField" {
+            return true;
+        }
+        let subrole = copy_string_attr(element, "AXSubrole").unwrap_or_default();
+        subrole == "AXSecureTextField"
+    }
+
+    /// Iterate up to `limit` AXUIElement children of `parent` (borrowed pointers valid for
+    /// the duration of `visit`, since `arr` owns the underlying CFArray).
+    pub fn visit_children(
+        parent: AXUIElementRef,
+        limit: usize,
+        mut visit: impl FnMut(AXUIElementRef) -> bool,
+    ) {
+        let Some(arr) = copy_attribute(parent, "AXChildren") else {
+            return;
+        };
+        unsafe {
+            if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+                return;
+            }
+            let ax_type_id = AXUIElementGetTypeID();
+            let count = (CFArrayGetCount(arr.as_ptr()).max(0) as usize).min(limit);
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(arr.as_ptr(), i as CFIndex);
+                if !item.is_null() && CFGetTypeID(item) == ax_type_id && !visit(item) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_frontmost_app_macos() -> Option<MacosAppSnapshot> {
+    use objc2_app_kit::NSWorkspace;
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let pid = app.processIdentifier();
+    let app_name = app
+        .localizedName()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bundle_id = app
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    Some(MacosAppSnapshot {
+        pid,
+        app_name,
+        bundle_id,
+    })
+}
+
+/// Safe macOS clipboard selection fallback: snapshots NSPasteboard changeCount + text,
+/// sends Cmd+C via Enigo on the main thread, checks if changeCount actually incremented,
+/// reads the copied selection, and restores the prior clipboard text.
+#[cfg(target_os = "macos")]
+fn try_clipboard_selection_fallback_macos(app: &tauri::AppHandle) -> Option<String> {
+    use enigo::{Direction, Key, Keyboard};
+    use objc2_app_kit::NSPasteboard;
+    use tauri::Manager;
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+
+    let clipboard = app.clipboard();
+    let original_text = clipboard.read_text().ok();
+    let change_before = NSPasteboard::generalPasteboard().changeCount();
+
+    let app_clone = app.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    if app
+        .run_on_main_thread(move || {
+            let res = (|| {
+                let enigo_state = app_clone
+                    .try_state::<crate::input::EnigoState>()
+                    .ok_or_else(|| "Enigo state unavailable".to_string())?;
+                let mut enigo = enigo_state
+                    .0
+                    .lock()
+                    .map_err(|e| format!("Enigo lock failed: {e}"))?;
+                enigo
+                    .key(Key::Meta, Direction::Press)
+                    .map_err(|e| e.to_string())?;
+                let click_res = enigo
+                    .key(Key::Unicode('c'), Direction::Click)
+                    .map_err(|e| e.to_string());
+                let _ = enigo.key(Key::Meta, Direction::Release);
+                click_res
+            })();
+            let _ = tx.send(res);
+        })
+        .is_err()
+    {
+        return None;
+    }
+
+    if rx.recv_timeout(Duration::from_millis(120)).ok()?.is_err() {
+        return None;
+    }
+
+    std::thread::sleep(Duration::from_millis(55));
+    let change_after = NSPasteboard::generalPasteboard().changeCount();
+    if change_after == change_before {
+        return None;
+    }
+
+    let copied = clipboard
+        .read_text()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&s, MAX_SELECTED_TEXT_CHARS));
+
+    if let Some(prev) = original_text {
+        let _ = clipboard.write_text(prev);
+    }
+
+    copied
+}
+
+#[cfg(target_os = "macos")]
+fn capture_for_snapshot(
+    snapshot: ForegroundSnapshot,
+    config: &ContextConfig,
+    app_handle: Option<&tauri::AppHandle>,
+) -> ContextCapture {
+    use std::time::Instant;
+
+    let Some(app_info) = snapshot.macos_app.or_else(capture_frontmost_app_macos) else {
+        return ContextCapture::empty();
+    };
+
+    let app_name = if !app_info.app_name.is_empty() {
+        app_info.app_name
+    } else {
+        app_info.bundle_id.clone()
+    };
+    let bundle_id = app_info.bundle_id;
+    let is_terminal = is_terminal_app(&app_name) || is_terminal_app(&bundle_id);
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(A11Y_BUDGET_MS);
+
+    let trusted = macos_a11y::is_trusted();
+    let app_elem = if trusted && app_info.pid > 0 {
+        macos_a11y::create_app_element(app_info.pid)
+    } else {
+        None
+    };
+
+    // 1. Active window title via AXFocusedWindow
+    let window_title = app_elem
+        .as_ref()
+        .and_then(|elem| macos_a11y::copy_element_attr(elem.as_ptr(), "AXFocusedWindow"))
+        .and_then(|win| macos_a11y::copy_string_attr(win.as_ptr(), "AXTitle"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    // 2. Privacy denylist check BEFORE touching focused field text or selection
+    if is_privacy_redacted(&app_name, &window_title, &config.privacy_denylist)
+        || (!bundle_id.is_empty()
+            && is_privacy_redacted(&bundle_id, &window_title, &config.privacy_denylist))
+    {
+        return ContextCapture {
+            app_name: String::new(),
+            window_title: String::new(),
+            category: AppCategory::Default,
+            resolved_tone: ToneStyle::Balanced,
+            resolved_profile_name: None,
+            resolved_custom_instructions: None,
+            screen_context: None,
+            selected_text: None,
+            redacted_for_privacy: true,
+            is_terminal,
+        };
+    }
+
+    let mut category = classify_app(&app_name, &window_title);
+    if category == AppCategory::Default && !bundle_id.is_empty() {
+        category = classify_app(&bundle_id, &window_title);
+    }
+
+    let (resolved_tone, resolved_profile_name, resolved_custom_instructions) = {
+        let primary = resolve_style_profile(&app_name, &window_title, category, config);
+        if primary.1.is_some() || bundle_id.is_empty() {
+            primary
+        } else {
+            resolve_style_profile(&bundle_id, &window_title, category, config)
+        }
+    };
+
+    let mut screen_context: Option<String> = None;
+    let mut selected_text: Option<String> = None;
+    let mut password_focused = false;
+
+    // 3. Bounded macOS Accessibility (AXUIElement) probe
+    if let Some(ref elem) = app_elem {
+        if (config.screen_context_enabled || config.command_mode_enabled)
+            && Instant::now() < deadline
+        {
+            if let Some(focused) =
+                macos_a11y::copy_element_attr(elem.as_ptr(), "AXFocusedUIElement")
+            {
+                if macos_a11y::is_secure_field(focused.as_ptr()) {
+                    password_focused = true;
+                } else {
+                    // 3a. Silent selected text for Command/Edit Mode
+                    if config.command_mode_enabled {
+                        if let Some(sel) =
+                            macos_a11y::copy_string_attr(focused.as_ptr(), "AXSelectedText")
+                        {
+                            let trimmed = sel.trim();
+                            if !trimmed.is_empty() {
+                                selected_text =
+                                    Some(truncate_chars(trimmed, MAX_SELECTED_TEXT_CHARS));
+                            }
+                        }
+                    }
+
+                    // 3b. Focused field text value
+                    if config.screen_context_enabled && Instant::now() < deadline {
+                        if let Some(val) = macos_a11y::copy_string_attr(focused.as_ptr(), "AXValue")
+                        {
+                            screen_context = normalize_snippet(&val, MAX_SCREEN_CONTEXT_CHARS);
+                        }
+                    }
+
+                    // 3c. Nearby visible labels & sibling text (walk up 3 parent levels)
+                    if config.screen_context_enabled
+                        && screen_context.as_ref().map(|s| s.len()).unwrap_or(0) < 200
+                        && Instant::now() < deadline
+                    {
+                        let mut collected = Vec::<String>::new();
+                        if let Some(existing) = &screen_context {
+                            collected.push(existing.clone());
+                        }
+                        let mut visited = 0usize;
+                        let mut current: Option<macos_a11y::CfOwned> = Some(focused);
+
+                        for _depth in 0..3 {
+                            if visited >= A11Y_MAX_NODES || Instant::now() >= deadline {
+                                break;
+                            }
+                            let Some(node) = current.take() else {
+                                break;
+                            };
+                            let parent = macos_a11y::copy_element_attr(node.as_ptr(), "AXParent");
+                            if let Some(ref p) = parent {
+                                macos_a11y::visit_children(p.as_ptr(), 16, |child| {
+                                    if visited >= A11Y_MAX_NODES || Instant::now() >= deadline {
+                                        return false;
+                                    }
+                                    visited += 1;
+                                    if !macos_a11y::is_secure_field(child) {
+                                        let candidate =
+                                            macos_a11y::copy_string_attr(child, "AXTitle")
+                                                .filter(|s| !s.trim().is_empty())
+                                                .or_else(|| {
+                                                    macos_a11y::copy_string_attr(child, "AXValue")
+                                                        .filter(|s| !s.trim().is_empty())
+                                                })
+                                                .or_else(|| {
+                                                    macos_a11y::copy_string_attr(
+                                                        child,
+                                                        "AXDescription",
+                                                    )
+                                                });
+                                        if let Some(text) = candidate {
+                                            let trimmed = text.trim();
+                                            if trimmed.len() >= 3
+                                                && !collected.iter().any(|c| c == trimmed)
+                                            {
+                                                collected.push(trimmed.to_string());
+                                            }
+                                        }
+                                    }
+                                    true
+                                });
+                            }
+                            current = parent;
+                        }
+
+                        if !collected.is_empty() {
+                            let joined = collected.join(" | ");
+                            screen_context = normalize_snippet(&joined, MAX_SCREEN_CONTEXT_CHARS);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if password_focused {
+        return ContextCapture {
+            app_name: String::new(),
+            window_title: String::new(),
+            category: AppCategory::Default,
+            resolved_tone: ToneStyle::Balanced,
+            resolved_profile_name: None,
+            resolved_custom_instructions: None,
+            screen_context: None,
+            selected_text: None,
+            redacted_for_privacy: true,
+            is_terminal,
+        };
+    }
+
+    // 4. Optional safe Cmd+C clipboard fallback when AXSelectedText is unavailable
+    if config.command_mode_enabled
+        && config.clipboard_selection_fallback
+        && selected_text.is_none()
+        && !is_terminal
+    {
+        if let Some(app) = app_handle {
+            selected_text = try_clipboard_selection_fallback_macos(app);
+        }
+    }
+
+    ContextCapture {
+        app_name: if config.active_window_enabled {
+            app_name
+        } else {
+            String::new()
+        },
+        window_title: if config.active_window_enabled {
+            truncate_chars(&window_title, MAX_WINDOW_TITLE_CHARS)
+        } else {
+            String::new()
+        },
+        category,
+        resolved_tone,
+        resolved_profile_name,
+        resolved_custom_instructions,
+        screen_context: if config.screen_context_enabled {
+            screen_context
+        } else {
+            None
+        },
+        selected_text: if config.command_mode_enabled {
+            selected_text
+        } else {
+            None
+        },
+        redacted_for_privacy: false,
+        is_terminal,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn capture_for_snapshot(
     _snapshot: ForegroundSnapshot,
     _config: &ContextConfig,
@@ -1090,5 +2667,93 @@ mod tests {
         });
         let got = store.take_session(42, Duration::from_millis(200));
         assert_eq!(got.unwrap().app_name, "notepad.exe");
+    }
+
+    #[test]
+    fn classifies_linux_and_macos_apps_and_terminals() {
+        // Linux WM classes & process names
+        assert_eq!(
+            classify_app("com.t3tools.T3Code", "T3 Code (Beta)"),
+            AppCategory::Code
+        );
+        assert_eq!(classify_app("alacritty", "zsh"), AppCategory::Code);
+        assert_eq!(classify_app("org.kde.konsole", "bash"), AppCategory::Code);
+        assert_eq!(
+            classify_app("firefox", "Gmail - Mozilla Firefox"),
+            AppCategory::Email
+        );
+        assert_eq!(classify_app("thunderbird", "Inbox"), AppCategory::Email);
+        assert_eq!(classify_app("vesktop", "#general"), AppCategory::Chat);
+        assert_eq!(classify_app("obsidian", "Notes"), AppCategory::Docs);
+
+        // macOS app names & bundle IDs
+        assert_eq!(classify_app("Terminal", "zsh"), AppCategory::Code);
+        assert_eq!(classify_app("com.apple.Terminal", "zsh"), AppCategory::Code);
+        assert_eq!(
+            classify_app("com.googlecode.iterm2", "vim"),
+            AppCategory::Code
+        );
+        assert_eq!(classify_app("Xcode", "Mandy.xcodeproj"), AppCategory::Code);
+        assert_eq!(classify_app("com.apple.mail", "Inbox"), AppCategory::Email);
+        assert_eq!(
+            classify_app("com.apple.MobileSMS", "Messages"),
+            AppCategory::Chat
+        );
+        assert_eq!(
+            classify_app("Safari", "Pull Requests · Axyl07/Mandy - GitHub"),
+            AppCategory::Code
+        );
+        assert_eq!(classify_app("com.apple.Notes", "Ideas"), AppCategory::Docs);
+
+        // Terminal safety guard across Linux & macOS
+        assert!(is_terminal_app("kitty"));
+        assert!(is_terminal_app("ghostty"));
+        assert!(is_terminal_app("org.gnome.Terminal"));
+        assert!(is_terminal_app("foot"));
+        assert!(is_terminal_app("com.apple.Terminal"));
+        assert!(is_terminal_app("Terminal.app"));
+        assert!(is_terminal_app("iTerm2"));
+        assert!(!is_terminal_app("Safari"));
+        assert!(!is_terminal_app("firefox"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_hyprland_sway_and_atspi_state_bits() {
+        let hypr = parse_hyprland_active_window_json(
+            r#"{"class":"com.t3tools.T3Code","title":"T3 Code (Beta)","pid":986097}"#,
+        )
+        .unwrap();
+        assert_eq!(hypr.app_name, "com.t3tools.T3Code");
+        assert_eq!(hypr.window_title, "T3 Code (Beta)");
+        assert_eq!(hypr.pid, Some(986097));
+
+        let sway_tree: serde_json::Value = serde_json::json!({
+            "type": "root",
+            "focused": false,
+            "nodes": [{
+                "type": "workspace",
+                "focused": false,
+                "nodes": [{
+                    "type": "con",
+                    "focused": true,
+                    "app_id": "firefox",
+                    "name": "Inbox - Gmail - Mozilla Firefox",
+                    "pid": 12345
+                }]
+            }]
+        });
+        let sway = find_focused_sway_node(&sway_tree).unwrap();
+        assert_eq!(sway.app_name, "firefox");
+        assert_eq!(sway.window_title, "Inbox - Gmail - Mozilla Firefox");
+        assert_eq!(sway.pid, Some(12345));
+
+        let states = vec![
+            (1u32 << ATSPI_STATE_ACTIVE) | (1u32 << ATSPI_STATE_FOCUSED),
+            0,
+        ];
+        assert!(atspi_has_state(&states, ATSPI_STATE_ACTIVE));
+        assert!(atspi_has_state(&states, ATSPI_STATE_FOCUSED));
+        assert!(!atspi_has_state(&states, 5));
     }
 }
