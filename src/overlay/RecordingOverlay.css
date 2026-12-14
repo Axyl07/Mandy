@@ -314,8 +314,9 @@
 }
 .sbase-l {
   display: flex;
-  padding-left: 5px;
+  min-width: 22px;
   align-items: center;
+  justify-content: center;
   justify-self: start;
 }
 .sbase-r {
@@ -324,15 +325,52 @@
   gap: 10px;
   justify-self: end;
 }
+.sstop {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  flex: none;
+  padding: 0;
+  border: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    transform 100ms ease;
+}
+.sstop:hover,
+.sstop:focus-visible {
+  background: var(--s-accent-soft);
+  outline: none;
+}
+.sstop:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--s-accent);
+}
+.sstop:active {
+  transform: scale(0.95);
+}
 .sdot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   flex: none;
   box-sizing: border-box;
   transition:
-    background-color 180ms ease,
-    opacity 180ms ease;
+    background-color 150ms ease,
+    border-radius 150ms ease,
+    opacity 150ms ease;
+}
+.sstop:hover .sdot,
+.sstop:focus-visible .sdot {
+  border-radius: 2px;
+  background: var(--s-accent);
+  opacity: 1;
+  animation: none;
 }
 .sdot.ready {
   background: var(--s-accent);

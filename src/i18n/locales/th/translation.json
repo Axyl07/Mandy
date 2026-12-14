@@ -1122,7 +1122,8 @@
   "overlay": {
     "transcribing": "กำลังถอดเสียง...",
     "processing": "กำลังประมวลผล...",
-    "loadingModel": "กำลังโหลดโมเดล..."
+    "loadingModel": "กำลังโหลดโมเดล...",
+    "finishRecording": "สิ้นสุดการถอดเสียง"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} อาจกำลังบล็อกปุ่มลัด 1 รายการ",

@@ -207,6 +207,7 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
+    FinishRecording,
     Cancel { recording_was_active: bool },
     ProcessingFinished,
 }
@@ -500,6 +501,16 @@ impl CoordinatorState {
         None
     }
 
+    fn on_finish_recording(&mut self) -> Option<Effect> {
+        let binding_id = match &self.stage {
+            Stage::Recording(id) => id.clone(),
+            Stage::Idle | Stage::Processing => return None,
+        };
+        self.pending_release = None;
+        self.pending_press = None;
+        Some(self.begin_processing(binding_id, "overlay".to_string()))
+    }
+
     fn on_cancel(&mut self, recording_was_active: bool) {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
@@ -623,6 +634,11 @@ impl TranscriptionCoordinator {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
+                        Command::FinishRecording => {
+                            if let Some(effect) = state.on_finish_recording() {
+                                run_effect(&app, &mut state, effect);
+                            }
+                        }
                         Command::Cancel {
                             recording_was_active,
                         } => {
@@ -709,6 +725,14 @@ impl TranscriptionCoordinator {
             }))
             .is_err()
         {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
+    /// Finish the active recording and hand it to transcription/post-processing,
+    /// matching a hotkey release or toggle-off press (used by the overlay stop button).
+    pub fn finish_recording(&self) {
+        if self.tx.send(Command::FinishRecording).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -1733,5 +1757,53 @@ mod tests {
             "held 400ms since the real key-down: must stop, not lock"
         );
         assert_eq!(state.stage, Stage::Processing);
+    }
+
+    #[test]
+    fn finish_recording_stops_active_toggle_and_ptt_sessions() {
+        // Toggle mode (transcribe_with_post_process)
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        let mut ev = input(ShortcutActivation::Toggle, true);
+        ev.binding_id = "transcribe_with_post_process".into();
+        assert!(matches!(
+            state.on_input(ev, t0),
+            Some(Effect::Start { ref binding_id, .. }) if binding_id == "transcribe_with_post_process"
+        ));
+        assert!(matches!(
+            state.on_finish_recording(),
+            Some(Effect::Stop { ref binding_id, .. }) if binding_id == "transcribe_with_post_process"
+        ));
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(
+            state.on_finish_recording().is_none(),
+            "double-click must be a no-op"
+        );
+
+        // Push-to-talk mode: clicking finish while key is held or in release grace
+        // stops immediately, clears pending release, and ignores the later key-up.
+        let mut ptt = CoordinatorState::new();
+        assert!(matches!(
+            ptt.on_input(ptt_input(true), t0),
+            Some(Effect::Start { .. })
+        ));
+        assert!(ptt.on_input(ptt_input(false), t0 + ms(200)).is_none());
+        assert!(ptt.grace_deadline().is_some());
+        assert!(matches!(
+            ptt.on_finish_recording(),
+            Some(Effect::Stop { ref binding_id, .. }) if binding_id == "transcribe"
+        ));
+        assert_eq!(ptt.stage, Stage::Processing);
+        assert!(ptt.grace_deadline().is_none());
+        assert!(ptt.on_input(ptt_input(false), t0 + ms(260)).is_none());
+        assert!(ptt.on_processing_finished().is_none());
+        assert_eq!(ptt.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn finish_recording_is_noop_when_idle() {
+        let mut state = CoordinatorState::new();
+        assert!(state.on_finish_recording().is_none());
+        assert_eq!(state.stage, Stage::Idle);
     }
 }

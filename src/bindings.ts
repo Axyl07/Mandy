@@ -576,6 +576,9 @@ async isNoTrayFlagSet() : Promise<boolean> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+async finishRecording() : Promise<void> {
+    await TAURI_INVOKE("finish_recording");
+},
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
 },

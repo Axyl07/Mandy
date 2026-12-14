@@ -293,11 +293,31 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
+  const finishBtn = (
+    <button
+      type="button"
+      className={`sstop ${captureReady ? "ready" : "arming"}`}
+      aria-label={t("overlay.finishRecording")}
+      title={t("overlay.finishRecording")}
+      onClick={(e) => {
+        e.stopPropagation();
+        commands.finishRecording();
+      }}
+    >
+      <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
+    </button>
+  );
+
   const cancelBtn = (
     <button
+      type="button"
       className="sx"
       aria-label={t("tray.cancel")}
-      onClick={() => commands.cancelOperation()}
+      title={t("tray.cancel")}
+      onClick={(e) => {
+        e.stopPropagation();
+        commands.cancelOperation();
+      }}
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <path
@@ -310,13 +330,11 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot (left) | waveform (center) | timer + cancel (right) — same structure for
+  // stop/dot (left) | waveform (center) | timer + cancel (right) — same structure for
   // pill & panel, so the Live morph is a pure width change.
   const listeningRow = (showTimer: boolean, showCancel: boolean) => (
     <div className="sbase">
-      <div className="sbase-l">
-        <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
-      </div>
+      <div className="sbase-l">{finishBtn}</div>
       {waveform}
       <div className="sbase-r">
         {showTimer && <span className="stimer">{fmtTime(elapsed)}</span>}
