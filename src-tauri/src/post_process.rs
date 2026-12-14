@@ -856,7 +856,6 @@ pub fn match_cleaned_prefix<'a>(final_raw: &'a str, cleaned_raw_prefix: &str) ->
     }
 
     let mut matched = 0usize;
-    let mut end_byte = 0usize;
     for w in final_raw.split_whitespace() {
         let nw = norm_word(w);
         if nw.is_empty() {
@@ -864,9 +863,9 @@ pub fn match_cleaned_prefix<'a>(final_raw: &'a str, cleaned_raw_prefix: &str) ->
         }
         if matched < prefix_words.len() && nw == prefix_words[matched] {
             matched += 1;
-            let off = w.as_ptr() as usize - final_raw.as_ptr() as usize;
-            end_byte = off + w.len();
             if matched == prefix_words.len() {
+                let off = w.as_ptr() as usize - final_raw.as_ptr() as usize;
+                let end_byte = off + w.len();
                 return Some(final_raw[end_byte..].trim_start());
             }
         } else {

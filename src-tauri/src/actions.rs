@@ -177,7 +177,7 @@ fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool
 }
 
 async fn post_process_transcription(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     settings: &AppSettings,
     local_llm: Option<&Arc<LocalLlmManager>>,
     transcription: &str,
@@ -192,7 +192,7 @@ async fn post_process_transcription(
     };
     if let (Some(sid), Some(speculative)) = (
         session_id,
-        app.try_state::<Arc<post_process::SpeculativeCleaner>>(),
+        app.and_then(|a| a.try_state::<Arc<post_process::SpeculativeCleaner>>()),
     ) {
         speculative
             .finish_session_and_process(sid, settings, local_llm, &request)
@@ -250,7 +250,7 @@ pub(crate) async fn process_transcription_output_for_session(
         let outcome = match tokio::time::timeout(
             POST_PROCESS_TIMEOUT,
             post_process_transcription(
-                app,
+                Some(app),
                 &settings,
                 local_llm.as_ref(),
                 raw_for_llm,
@@ -997,9 +997,11 @@ mod tests {
 
     fn run_post_process(settings: &AppSettings, transcription: &str) -> PostProcessOutcome {
         tauri::async_runtime::block_on(post_process_transcription(
+            None,
             settings,
             None,
             transcription,
+            None,
             None,
         ))
     }

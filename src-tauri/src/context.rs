@@ -1011,12 +1011,10 @@ pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &s
                 continue;
             }
 
-            let mut score = 0.0_f64;
-
             // Exact normalized match (captures exact casing/digits/punctuation like "Tauri", "Tripo3D", "Gemma 3").
-            if probe.norm == cand_norm {
+            let score = if probe.norm == cand_norm {
                 if distinctive || cand_is_phrase {
-                    score = 1.0;
+                    1.0
                 } else {
                     // Plain all-lowercase word already spelled identically doesn't need hinting.
                     continue;
@@ -1076,11 +1074,12 @@ pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &s
                     0.0
                 };
 
-                score = lexical.max(phon_score).max(soundex_boost);
-                if distinctive && score > 0.0 {
-                    score += 0.04;
+                let mut s = lexical.max(phon_score).max(soundex_boost);
+                if distinctive && s > 0.0 {
+                    s += 0.04;
                 }
-            }
+                s
+            };
 
             if score > best_score {
                 best_score = score;
@@ -1129,21 +1128,27 @@ fn select_relevant_screen_snippet(
     let mut seen: HashSet<String> = HashSet::new();
     let mut total_chars = 0usize;
 
-    let mut push_part = |raw: &str| {
-        if total_chars >= max_chars {
+    fn push_part(
+        raw: &str,
+        max_chars: usize,
+        total_chars: &mut usize,
+        seen: &mut HashSet<String>,
+        parts: &mut Vec<String>,
+    ) {
+        if *total_chars >= max_chars {
             return;
         }
-        let Some(clean) = normalize_snippet(raw, max_chars.saturating_sub(total_chars)) else {
+        let Some(clean) = normalize_snippet(raw, max_chars.saturating_sub(*total_chars)) else {
             return;
         };
         if clean.len() < 3 {
             return;
         }
         if seen.insert(clean.to_lowercase()) {
-            total_chars += clean.chars().count() + 3;
+            *total_chars += clean.chars().count() + 3;
             parts.push(clean);
         }
-    };
+    }
 
     // 1. Prioritize lines from full-display OCR/windows containing matched terms.
     if let Some(full) = full_screen_text {
@@ -1152,7 +1157,7 @@ fn select_relevant_screen_snippet(
             for line in full.lines() {
                 let lower = line.to_lowercase();
                 if needles.iter().any(|n| lower.contains(n)) {
-                    push_part(line);
+                    push_part(line, max_chars, &mut total_chars, &mut seen, &mut parts);
                 }
                 if total_chars >= max_chars / 2 {
                     break;
@@ -1163,7 +1168,7 @@ fn select_relevant_screen_snippet(
 
     // 2. Include focused-field / UIA snippet.
     if let Some(sc) = screen_context {
-        push_part(sc);
+        push_part(sc, max_chars, &mut total_chars, &mut seen, &mut parts);
     }
 
     // 3. Fill remaining budget with top visible lines from full-display text.
@@ -1172,7 +1177,7 @@ fn select_relevant_screen_snippet(
             if total_chars >= max_chars {
                 break;
             }
-            push_part(line);
+            push_part(line, max_chars, &mut total_chars, &mut seen, &mut parts);
         }
     }
 
