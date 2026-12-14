@@ -1126,6 +1126,7 @@ pub fn run(cli_args: CliArgs) {
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            app.manage(Arc::new(post_process::SpeculativeCleaner::new()));
 
             initialize_core_logic(&app_handle);
 

@@ -16,10 +16,12 @@ use crate::settings::{
     APPLE_INTELLIGENCE_PROVIDER_ID, LOCAL_LLM_PROVIDER_ID,
 };
 use log::{debug, error, info, warn};
+use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
 
 const TRANSCRIPTION_FIELD: &str = "transcription";
 
@@ -220,12 +222,166 @@ pub fn apply_dictionary_mappings_fallback(text: &str, mappings: &[DictionaryMapp
     result
 }
 
+/// Parse a small spoken English cardinal word (0..1000) into its numeric string.
+fn spoken_number_to_digits(word: &str) -> Option<&'static str> {
+    match word.to_ascii_lowercase().as_str() {
+        "zero" => Some("0"),
+        "one" => Some("1"),
+        "two" => Some("2"),
+        "three" => Some("3"),
+        "four" => Some("4"),
+        "five" => Some("5"),
+        "six" => Some("6"),
+        "seven" => Some("7"),
+        "eight" => Some("8"),
+        "nine" => Some("9"),
+        "ten" => Some("10"),
+        "eleven" => Some("11"),
+        "twelve" => Some("12"),
+        "thirteen" => Some("13"),
+        "fourteen" => Some("14"),
+        "fifteen" => Some("15"),
+        "sixteen" => Some("16"),
+        "seventeen" => Some("17"),
+        "eighteen" => Some("18"),
+        "nineteen" => Some("19"),
+        "twenty" => Some("20"),
+        "thirty" => Some("30"),
+        "forty" => Some("40"),
+        "fifty" => Some("50"),
+        "sixty" => Some("60"),
+        "seventy" => Some("70"),
+        "eighty" => Some("80"),
+        "ninety" => Some("90"),
+        "hundred" => Some("100"),
+        "thousand" => Some("1000"),
+        _ => None,
+    }
+}
+
+/// Deterministic post-LLM safety net that converts clear-cut spoken multipliers
+/// (`"one hundred times faster"` -> `"100x faster"`, `"ten times more"` -> `"10x more"`)
+/// and unambiguous spoken numeric sequences/labels/units (`"one, two, or three"` ->
+/// `"1, 2, or 3"`, `"tier two"` -> `"tier 2"`, `"fifty percent"` -> `"50%"`) into
+/// crisp numeral form while preserving natural English idioms (`"one of"`, `"once"`,
+/// `"someone"`, `"the first time"`).
+pub fn normalize_spoken_numbers_and_multipliers(text: &str) -> String {
+    static RE_HUNDRED_THOUSAND_MULT: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:a|one)\s+)?(hundred|thousand)\s+times\s+(faster|slower|bigger|smaller|more|less|better|worse|higher|lower|larger|cheaper|quicker|stronger|louder|wider|longer|shorter|speedup|improvement|increase|boost|gain)\b",
+        )
+        .unwrap()
+    });
+    static RE_SMALL_MULT: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|\d+)\s+times\s+(faster|slower|bigger|smaller|more|less|better|worse|higher|lower|larger|cheaper|quicker|stronger|louder|wider|longer|shorter|speedup|improvement|increase|boost|gain)\b",
+        )
+        .unwrap()
+    });
+    static RE_THREE_SEQ: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(zero|one|two|three|four|five|six|seven|eight|nine|ten)\s*,\s*(zero|one|two|three|four|five|six|seven|eight|nine|ten)\s*,?\s*(or|and)\s+(zero|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        )
+        .unwrap()
+    });
+    static RE_TWO_SEQ: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(zero|one|two|three|four|five|six|seven|eight|nine|ten)\s+(or|to)\s+(zero|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        )
+        .unwrap()
+    });
+    static RE_LABELED_NUM: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(number|option|step|item|point|tier|version|level|model|part|stage|phase|chapter|section)\s+(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b",
+        )
+        .unwrap()
+    });
+    static RE_PERCENT: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:one|a)\s+)?(zero|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\s+percent\b",
+        )
+        .unwrap()
+    });
+    static RE_UNIT_QTY: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(zero|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|ninety|hundred)\s+(seconds?|minutes?|hours?|days?|weeks?|months?|years?|gb|mb|kb|tb|ms|px|hz|khz|fps|tokens?|watts?|dollars?|euros?)\b",
+        )
+        .unwrap()
+    });
+
+    let mut out = RE_HUNDRED_THOUSAND_MULT
+        .replace_all(text, |caps: &regex::Captures| {
+            let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            format!("{num}x {}", &caps[2])
+        })
+        .into_owned();
+
+    out = RE_SMALL_MULT
+        .replace_all(&out, |caps: &regex::Captures| {
+            let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            format!("{num}x {}", &caps[2])
+        })
+        .into_owned();
+
+    out = RE_THREE_SEQ
+        .replace_all(&out, |caps: &regex::Captures| {
+            let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            let n2 = spoken_number_to_digits(&caps[2]).unwrap_or(&caps[2]);
+            let conj = &caps[3];
+            let n3 = spoken_number_to_digits(&caps[4]).unwrap_or(&caps[4]);
+            format!("{n1}, {n2}, {conj} {n3}")
+        })
+        .into_owned();
+
+    out = RE_TWO_SEQ
+        .replace_all(&out, |caps: &regex::Captures| {
+            let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            let conj = &caps[2];
+            let n2 = spoken_number_to_digits(&caps[3]).unwrap_or(&caps[3]);
+            format!("{n1} {conj} {n2}")
+        })
+        .into_owned();
+
+    out = RE_LABELED_NUM
+        .replace_all(&out, |caps: &regex::Captures| {
+            let label = &caps[1];
+            let n = spoken_number_to_digits(&caps[2]).unwrap_or(&caps[2]);
+            format!("{label} {n}")
+        })
+        .into_owned();
+
+    out = RE_PERCENT
+        .replace_all(&out, |caps: &regex::Captures| {
+            let n = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            format!("{n}%")
+        })
+        .into_owned();
+
+    out = RE_UNIT_QTY
+        .replace_all(&out, |caps: &regex::Captures| {
+            let n = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+            format!("{n} {}", &caps[2])
+        })
+        .into_owned();
+
+    out
+}
+
 /// Execute Stage-2 post-processing with support for the managed/external local
 /// `llama-server` sidecar, cloud providers, and automatic local->cloud failover.
 pub async fn run_stage2(
     settings: &AppSettings,
     local_llm: Option<&Arc<LocalLlmManager>>,
     request: &PostProcessRequest<'_>,
+) -> PostProcessOutcome {
+    run_stage2_with_continuation(settings, local_llm, request, None).await
+}
+
+async fn run_stage2_with_continuation(
+    settings: &AppSettings,
+    local_llm: Option<&Arc<LocalLlmManager>>,
+    request: &PostProcessRequest<'_>,
+    previous_cleaned_tail: Option<&str>,
 ) -> PostProcessOutcome {
     if is_blank_transcription(request.raw_transcript) {
         debug!("Stage-2 post-processing skipped because transcript is empty");
@@ -242,8 +398,11 @@ pub async fn run_stage2(
         request.custom_words,
         request.dictionary_mappings,
     );
-    let user_content =
-        context::format_user_message_with_context(request.raw_transcript, request.context);
+    let user_content = context::format_user_message_with_context_and_continuation(
+        request.raw_transcript,
+        request.context,
+        previous_cleaned_tail,
+    );
     let selected_text = request
         .context
         .filter(|c| !c.redacted_for_privacy)
@@ -347,12 +506,421 @@ pub async fn run_stage2(
     };
 
     // Deterministic safety net: ensure explicit spoken -> written dictionary mappings
-    // always land with exact casing/spelling even if a small local model slips.
+    // and unambiguous numeric/multiplier forms always land cleanly even if a small local model slips.
     match outcome {
-        PostProcessOutcome::Done(text) => PostProcessOutcome::Done(
-            apply_dictionary_mappings_fallback(&text, request.dictionary_mappings),
-        ),
+        PostProcessOutcome::Done(text) => {
+            let mapped = apply_dictionary_mappings_fallback(&text, request.dictionary_mappings);
+            let normalized = normalize_spoken_numbers_and_multipliers(&mapped);
+            PostProcessOutcome::Done(normalized)
+        }
         other => other,
+    }
+}
+
+/// Real-time incremental Stage-2 cleaner that runs on committed sentences/chunks WHILE
+/// the user is still speaking so long dictations finalize in ~150-300 ms instead of 3-5 s.
+pub struct SpeculativeCleaner {
+    inner: Mutex<SpeculativeState>,
+}
+
+#[derive(Default)]
+struct SpeculativeState {
+    session_id: u64,
+    active: bool,
+    in_flight: bool,
+    cleaned_raw_len: usize,
+    cleaned_raw_prefix: String,
+    cleaned_output: String,
+    latest_raw_committed: String,
+    context_store: Option<Arc<context::SessionContextStore>>,
+}
+
+impl Default for SpeculativeCleaner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeculativeCleaner {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(SpeculativeState::default()),
+        }
+    }
+
+    /// Start tracking a fresh dictation session for incremental real-time cleanup.
+    pub fn begin_session(&self, session_id: u64, context_store: Arc<context::SessionContextStore>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.session_id = session_id;
+        st.active = true;
+        st.in_flight = false;
+        st.cleaned_raw_len = 0;
+        st.cleaned_raw_prefix.clear();
+        st.cleaned_output.clear();
+        st.latest_raw_committed.clear();
+        st.context_store = Some(context_store);
+    }
+
+    /// Cancel any active speculative session immediately.
+    pub fn cancel_session(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = false;
+        st.cleaned_raw_len = 0;
+        st.cleaned_raw_prefix.clear();
+        st.cleaned_output.clear();
+        st.latest_raw_committed.clear();
+    }
+
+    /// Feed cumulative committed transcript text from live streaming ASR or live chunked ASR.
+    /// Whenever a complete sentence (>= 10 words) or long clause (>= 28 words) is ready and no
+    /// Stage-2 request is currently in flight, cleans that chunk in the background immediately.
+    pub fn on_committed_text(self: &Arc<Self>, app: &AppHandle, full_committed_raw: &str) {
+        let spawn_job = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active || full_committed_raw.len() <= st.cleaned_raw_len {
+                return;
+            }
+            if !full_committed_raw.is_char_boundary(st.cleaned_raw_len)
+                || !full_committed_raw.starts_with(&st.cleaned_raw_prefix)
+            {
+                // ASR revised earlier committed text; reset incremental prefix safely.
+                st.cleaned_raw_len = 0;
+                st.cleaned_raw_prefix.clear();
+                st.cleaned_output.clear();
+            }
+            st.latest_raw_committed = full_committed_raw.to_string();
+            if st.in_flight {
+                return;
+            }
+            let uncleaned = &full_committed_raw[st.cleaned_raw_len..];
+            let Some(cut_len) = next_speculative_chunk(uncleaned) else {
+                return;
+            };
+            let chunk_raw = uncleaned[..cut_len].to_string();
+            let new_raw_end = st.cleaned_raw_len + cut_len;
+            let new_raw_prefix = full_committed_raw[..new_raw_end].to_string();
+            let prev_tail = last_n_words(&st.cleaned_output, 16);
+            let session_id = st.session_id;
+            let context_store = st.context_store.clone();
+            st.in_flight = true;
+            (
+                session_id,
+                chunk_raw,
+                new_raw_end,
+                new_raw_prefix,
+                prev_tail,
+                context_store,
+            )
+        };
+
+        let (session_id, chunk_raw, new_raw_end, new_raw_prefix, prev_tail, context_store) =
+            spawn_job;
+        let cleaner = Arc::clone(self);
+        let app_clone = app.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let started = Instant::now();
+            let settings = crate::settings::get_settings(&app_clone);
+            let should_run = settings.post_process_enabled && settings.post_process_primary_hotkey;
+            let ctx = context_store
+                .as_ref()
+                .and_then(|store| store.peek_session(session_id));
+
+            // Never speculatively clean in Command/Edit Mode (selected text requires the full instruction).
+            let skip_for_command_mode = ctx.as_ref().is_some_and(|c| c.has_selected_text());
+
+            let outcome = if should_run && !skip_for_command_mode {
+                let local_llm = app_clone
+                    .try_state::<Arc<LocalLlmManager>>()
+                    .map(|s| Arc::clone(s.inner()));
+                let req = PostProcessRequest {
+                    raw_transcript: &chunk_raw,
+                    custom_words: &settings.custom_words,
+                    dictionary_mappings: &settings.dictionary_mappings,
+                    context: ctx.as_ref(),
+                };
+                run_stage2_with_continuation(
+                    &settings,
+                    local_llm.as_ref(),
+                    &req,
+                    prev_tail.as_deref(),
+                )
+                .await
+            } else {
+                PostProcessOutcome::Skipped
+            };
+
+            let next_committed_to_chain: Option<String> = {
+                let mut st = cleaner.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = false;
+                if st.session_id == session_id && st.active {
+                    if let PostProcessOutcome::Done(cleaned_chunk) = outcome {
+                        info!(
+                            "Speculative Stage-2 cleaned chunk ({}w) in {:?} while speaking",
+                            chunk_raw.split_whitespace().count(),
+                            started.elapsed()
+                        );
+                        st.cleaned_output =
+                            join_cleaned_segments(&st.cleaned_output, &cleaned_chunk);
+                        st.cleaned_raw_len = new_raw_end;
+                        st.cleaned_raw_prefix = new_raw_prefix;
+                        if st.latest_raw_committed.len() > st.cleaned_raw_len {
+                            Some(st.latest_raw_committed.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(latest) = next_committed_to_chain {
+                cleaner.on_committed_text(&app_clone, &latest);
+            }
+        });
+    }
+
+    /// Return the Live overlay display string: substitutes the already-cleaned prefix in
+    /// place of the cleaned portion of `raw_committed` so the user sees formatted text in real time.
+    pub fn display_committed(&self, raw_committed: &str) -> String {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active
+            && !st.cleaned_output.is_empty()
+            && st.cleaned_raw_len > 0
+            && raw_committed.len() >= st.cleaned_raw_len
+            && raw_committed.is_char_boundary(st.cleaned_raw_len)
+            && raw_committed[..st.cleaned_raw_len] == st.cleaned_raw_prefix
+        {
+            let tail = raw_committed[st.cleaned_raw_len..].trim_start();
+            return join_cleaned_segments(&st.cleaned_output, tail);
+        }
+        raw_committed.to_string()
+    }
+
+    /// Finalize `session_id` after Stage-1 ASR completes. If earlier sentences were already
+    /// cleaned speculatively while speaking (and the final tail has no retroactive retraction
+    /// or Command Mode selection), only cleans the remaining short tail for near-instant paste!
+    pub async fn finish_session_and_process(
+        &self,
+        session_id: u64,
+        settings: &AppSettings,
+        local_llm: Option<&Arc<LocalLlmManager>>,
+        request: &PostProcessRequest<'_>,
+    ) -> PostProcessOutcome {
+        // Stop launching any new speculative chunks for this session.
+        let mut wait_needed = false;
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.session_id == session_id {
+                st.active = false;
+                wait_needed = st.in_flight;
+            }
+        }
+
+        // Wait briefly (up to 450 ms) if a speculative chunk is just finishing on the GPU
+        // so we reuse its work and don't contend on `--parallel 1`.
+        if wait_needed {
+            let wait_deadline = Instant::now() + Duration::from_millis(450);
+            while Instant::now() < wait_deadline {
+                let still_running = {
+                    let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.session_id == session_id && st.in_flight
+                };
+                if !still_running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+
+        let (cleaned_raw_prefix, cleaned_output) = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.session_id == session_id {
+                (st.cleaned_raw_prefix.clone(), st.cleaned_output.clone())
+            } else {
+                (String::new(), String::new())
+            }
+        };
+
+        let in_command_mode = request.context.is_some_and(|c| c.has_selected_text());
+        if !in_command_mode && !cleaned_raw_prefix.is_empty() && !cleaned_output.is_empty() {
+            if let Some(tail_raw) =
+                match_cleaned_prefix(request.raw_transcript, &cleaned_raw_prefix)
+            {
+                if !contains_retroactive_correction(tail_raw) {
+                    if tail_raw.trim().is_empty() {
+                        info!("Speculative Stage-2 fast path: 100% already cleaned (0 ms tail)");
+                        let mapped = apply_dictionary_mappings_fallback(
+                            &cleaned_output,
+                            request.dictionary_mappings,
+                        );
+                        return PostProcessOutcome::Done(normalize_spoken_numbers_and_multipliers(
+                            &mapped,
+                        ));
+                    }
+
+                    let tail_words = tail_raw.split_whitespace().count();
+                    info!(
+                        "Speculative Stage-2 fast path: reusing {} pre-cleaned chars, cleaning {} tail words",
+                        cleaned_output.len(),
+                        tail_words
+                    );
+                    let prev_tail = last_n_words(&cleaned_output, 16);
+                    let tail_req = PostProcessRequest {
+                        raw_transcript: tail_raw,
+                        custom_words: request.custom_words,
+                        dictionary_mappings: request.dictionary_mappings,
+                        context: request.context,
+                    };
+                    if let PostProcessOutcome::Done(cleaned_tail) = run_stage2_with_continuation(
+                        settings,
+                        local_llm,
+                        &tail_req,
+                        prev_tail.as_deref(),
+                    )
+                    .await
+                    {
+                        let combined = join_cleaned_segments(&cleaned_output, &cleaned_tail);
+                        return PostProcessOutcome::Done(combined);
+                    }
+                } else {
+                    debug!(
+                        "Speculative Stage-2 falling back to full pass: retroactive correction in tail"
+                    );
+                }
+            }
+        }
+
+        run_stage2(settings, local_llm, request).await
+    }
+}
+
+/// Choose a clean cut byte length inside `uncleaned` for speculative background cleanup.
+/// Prefers sentence boundaries (`.`, `?`, `!`, `\n`) once at least 10 words have accumulated,
+/// or falls back to a word boundary with a 6-word lookahead buffer once 28+ words accumulate.
+pub fn next_speculative_chunk(uncleaned: &str) -> Option<usize> {
+    let words: Vec<(usize, &str)> = uncleaned
+        .split_whitespace()
+        .map(|w| {
+            let offset = w.as_ptr() as usize - uncleaned.as_ptr() as usize;
+            (offset, w)
+        })
+        .collect();
+
+    if words.len() < 10 {
+        return None;
+    }
+
+    // Prefer the latest sentence boundary leaving at least 10 words in the chunk.
+    for (idx, (off, word)) in words.iter().enumerate().rev() {
+        if idx + 1 < 10 {
+            break;
+        }
+        if word.ends_with('.') || word.ends_with('?') || word.ends_with('!') {
+            return Some(off + word.len());
+        }
+    }
+
+    // If the user is speaking a long unpunctuated run-on (>= 28 words), cut cleanly
+    // leaving 6 words of lookahead buffer so clauses stay coherent.
+    if words.len() >= 28 {
+        let cut_idx = words.len() - 6;
+        let (off, word) = words[cut_idx - 1];
+        return Some(off + word.len());
+    }
+
+    None
+}
+
+/// Match `cleaned_raw_prefix` against the start of `final_raw` on normalized lowercase words
+/// (tolerating minor trailing punctuation differences at the cut boundary) and return the
+/// remaining uncleaned tail slice of `final_raw`.
+pub fn match_cleaned_prefix<'a>(final_raw: &'a str, cleaned_raw_prefix: &str) -> Option<&'a str> {
+    fn norm_word(w: &str) -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    let prefix_words: Vec<String> = cleaned_raw_prefix
+        .split_whitespace()
+        .map(norm_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if prefix_words.is_empty() {
+        return None;
+    }
+
+    let mut matched = 0usize;
+    let mut end_byte = 0usize;
+    for w in final_raw.split_whitespace() {
+        let nw = norm_word(w);
+        if nw.is_empty() {
+            continue;
+        }
+        if matched < prefix_words.len() && nw == prefix_words[matched] {
+            matched += 1;
+            let off = w.as_ptr() as usize - final_raw.as_ptr() as usize;
+            end_byte = off + w.len();
+            if matched == prefix_words.len() {
+                return Some(final_raw[end_byte..].trim_start());
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Returns true if `tail` contains a retroactive self-correction/retraction cue that may
+/// need to revise or discard earlier already-cleaned sentences.
+pub fn contains_retroactive_correction(tail: &str) -> bool {
+    let lower = tail.to_lowercase();
+    const CUES: &[&str] = &[
+        "scratch that",
+        "never mind",
+        "nevermind",
+        "forget that",
+        "delete that",
+        "cancel that",
+        "start over",
+        "wait no",
+        "actually no",
+        "no wait",
+        "i mean ",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+fn last_n_words(text: &str, n: usize) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let start = words.len().saturating_sub(n);
+    Some(words[start..].join(" "))
+}
+
+pub fn join_cleaned_segments(prefix: &str, suffix: &str) -> String {
+    let p = prefix.trim_end();
+    let s = suffix.trim_start();
+    if p.is_empty() {
+        return s.to_string();
+    }
+    if s.is_empty() {
+        return p.to_string();
+    }
+    if s.starts_with(['.', ',', '!', '?', ';', ':', ')'])
+        || p.ends_with('\n')
+        || s.starts_with('\n')
+    {
+        format!("{p}{s}")
+    } else {
+        format!("{p} {s}")
     }
 }
 
@@ -833,5 +1401,50 @@ mod tests {
             sanitize_llm_output("1. First  \n2. Second  \n"),
             "1. First\n2. Second"
         );
+    }
+
+    #[test]
+    fn normalizes_spoken_numbers_and_multipliers_without_breaking_idioms() {
+        assert_eq!(
+            normalize_spoken_numbers_and_multipliers(
+                "Make the processing one hundred times faster and pick option one, two, or three."
+            ),
+            "Make the processing 100x faster and pick option 1, 2, or 3."
+        );
+        assert_eq!(
+            normalize_spoken_numbers_and_multipliers(
+                "Run ten times more tests for five minutes at fifty percent load on tier two."
+            ),
+            "Run 10x more tests for 5 minutes at 50% load on tier 2."
+        );
+        // Preserve natural English idioms
+        assert_eq!(
+            normalize_spoken_numbers_and_multipliers(
+                "This is one of the best tools someone built once upon a time."
+            ),
+            "This is one of the best tools someone built once upon a time."
+        );
+    }
+
+    #[test]
+    fn speculative_chunking_and_prefix_matching_work_cleanly() {
+        assert!(next_speculative_chunk("short sentence here.").is_none());
+
+        let committed =
+            "First we inspect the active window and run full display OCR on Windows. Then we keep talking";
+        let cut = next_speculative_chunk(committed).unwrap();
+        assert_eq!(
+            &committed[..cut],
+            "First we inspect the active window and run full display OCR on Windows."
+        );
+
+        let final_raw =
+            "First we inspect the active window and run full display OCR on Windows! Then we keep talking about numbers.";
+        let tail = match_cleaned_prefix(final_raw, &committed[..cut]).unwrap();
+        assert_eq!(tail, "Then we keep talking about numbers.");
+        assert!(!contains_retroactive_correction(tail));
+        assert!(contains_retroactive_correction(
+            "Wait no scratch that completely"
+        ));
     }
 }

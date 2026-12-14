@@ -156,6 +156,23 @@ impl<'a> ChunkedDecode<'a> {
             {
                 Ok(transcript) => {
                     self.transcripts.push(transcript);
+                    // Feed newly decoded live chunk to speculative Stage-2 cleanup so
+                    // long recordings on non-streaming models also clean incrementally.
+                    if let Some(speculative) = tauri::Manager::try_state::<
+                        std::sync::Arc<crate::post_process::SpeculativeCleaner>,
+                    >(&self.tm.app_handle)
+                    {
+                        let joined = crate::audio_toolkit::chunking::join_transcripts(
+                            &self
+                                .transcripts
+                                .iter()
+                                .map(|t| t.text.as_str())
+                                .collect::<Vec<_>>(),
+                        );
+                        speculative
+                            .inner()
+                            .on_committed_text(&self.tm.app_handle, &joined);
+                    }
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a
                     // large factor instead of infinity.

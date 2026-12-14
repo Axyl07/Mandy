@@ -1638,7 +1638,7 @@ mod tests {
         assert!(args.contains(&"0".to_string()));
         assert!(args.contains(&"--flash-attn".to_string()));
         assert!(args.contains(&"q8_0".to_string()));
-        assert!(args.contains(&"2048".to_string()));
+        assert!(args.contains(&"4096".to_string()));
         assert!(args.contains(&"8178".to_string()));
     }
 
@@ -1646,12 +1646,12 @@ mod tests {
     fn llama_server_args_omit_kv_quant_when_disabled() {
         let cfg = LocalLlmConfig {
             low_vram_kv_cache: false,
-            ctx_size: 4096,
+            ctx_size: 2048,
             ..Default::default()
         };
         let args = build_llama_server_args(Path::new("/models/qwen3.gguf"), &cfg);
         assert!(!args.contains(&"--cache-type-k".to_string()));
-        assert!(args.contains(&"4096".to_string()));
+        assert!(args.contains(&"2048".to_string()));
     }
 
     #[test]

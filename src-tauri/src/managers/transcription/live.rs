@@ -177,7 +177,18 @@ impl<'a> StreamSession<'a> {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative);
-                    emit_stream_text(&app_handle, &committed, &tentative);
+                    let display_committed = if let Some(speculative) =
+                        tauri::Manager::try_state::<Arc<crate::post_process::SpeculativeCleaner>>(
+                            &app_handle,
+                        ) {
+                        speculative
+                            .inner()
+                            .on_committed_text(&app_handle, &committed);
+                        speculative.display_committed(&committed)
+                    } else {
+                        committed
+                    };
+                    emit_stream_text(&app_handle, &display_committed, &tentative);
                 }
                 perf.maybe_log();
             }

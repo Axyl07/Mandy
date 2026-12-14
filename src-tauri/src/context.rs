@@ -20,9 +20,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const MAX_SCREEN_CONTEXT_CHARS: usize = 600;
+const MAX_SCREEN_CONTEXT_CHARS: usize = 900;
+const MAX_FULL_SCREEN_TEXT_CHARS: usize = 16_000;
+const MAX_MATCHED_SCREEN_TERMS: usize = 12;
 const MAX_SELECTED_TEXT_CHARS: usize = 4000;
 const MAX_WINDOW_TITLE_CHARS: usize = 160;
+#[cfg(windows)]
+const OCR_MAX_WIDTH: i32 = 1600;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const A11Y_BUDGET_MS: u64 = 120;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -106,7 +110,7 @@ pub struct ContextCapture {
     pub resolved_tone: ToneStyle,
     pub resolved_profile_name: Option<String>,
     pub resolved_custom_instructions: Option<String>,
-    /// Bounded visible / focused text snippet (up to 600 chars) for proper-noun & spelling hints.
+    /// Bounded visible / focused text snippet (up to 900 chars) for proper-noun & spelling hints.
     pub screen_context: Option<String>,
     /// Highlighted text captured for Command / Edit Mode (when enabled & safe).
     pub selected_text: Option<String>,
@@ -114,11 +118,25 @@ pub struct ContextCapture {
     pub redacted_for_privacy: bool,
     /// True when the active app is a terminal emulator (blocks synthetic Ctrl+C).
     pub is_terminal: bool,
+    /// Ephemeral, memory-only full display text (full-screen OCR + visible window titles + UIA)
+    /// used strictly for post-ASR phonetic/fuzzy term matching against the spoken transcript.
+    /// Never serialized across IPC or persisted to disk.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub full_screen_text: Option<String>,
 }
 
 impl ContextCapture {
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn redacted(is_terminal: bool) -> Self {
+        Self {
+            redacted_for_privacy: true,
+            is_terminal,
+            ..Self::default()
+        }
     }
 
     pub fn has_selected_text(&self) -> bool {
@@ -197,6 +215,15 @@ impl SessionContextStore {
             entry.ready = true;
             self.condvar.notify_all();
         }
+    }
+
+    /// Non-destructive peek at `session_id`'s completed capture (used by speculative
+    /// background cleanup chunks while the recording is still in progress).
+    pub fn peek_session(&self, session_id: u64) -> Option<ContextCapture> {
+        let map = self.inner.lock().unwrap();
+        map.get(&session_id)
+            .filter(|e| e.ready)
+            .and_then(|e| e.capture.clone())
     }
 
     /// Wait up to `timeout` for `session_id`'s capture to complete, then remove and return it.
@@ -582,11 +609,23 @@ pub fn format_user_message_with_context(
     raw_transcript: &str,
     context: Option<&ContextCapture>,
 ) -> String {
+    format_user_message_with_context_and_continuation(raw_transcript, context, None)
+}
+
+/// Same as [`format_user_message_with_context`], with an optional read-only
+/// `previous_cleaned_tail` hint for incremental chunk/tail cleanup so capitalization,
+/// punctuation, and sentence continuity flow smoothly without repeating earlier text.
+pub fn format_user_message_with_context_and_continuation(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+    previous_cleaned_tail: Option<&str>,
+) -> String {
     let mut out = String::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut selected_block: Option<String> = None;
 
     if let Some(ctx) = context {
         if !ctx.redacted_for_privacy {
-            let mut lines: Vec<String> = Vec::new();
             if !ctx.app_name.is_empty() {
                 lines.push(format!("App: {}", ctx.app_name));
             }
@@ -609,31 +648,78 @@ pub fn format_user_message_with_context(
                     lines.push(format!("Extra style note: {}", custom.trim()));
                 }
             }
-            if let Some(snippet) = &ctx.screen_context {
-                let clean = snippet.trim();
-                if !clean.is_empty() {
-                    lines.push(format!(
-                        "Visible screen text (for spelling/terminology reference only): {}",
-                        truncate_chars(clean, MAX_SCREEN_CONTEXT_CHARS)
-                    ));
+
+            // Build combined on-screen corpus (full-display OCR + visible titles + UIA snippet)
+            // and surface exact on-screen terms that phonetically/fuzzily match spoken words!
+            let mut corpus_parts: Vec<&str> = Vec::new();
+            if !ctx.window_title.trim().is_empty() {
+                corpus_parts.push(ctx.window_title.trim());
+            }
+            if let Some(ref s) = ctx.screen_context {
+                if !s.trim().is_empty() {
+                    corpus_parts.push(s.trim());
                 }
             }
+            if let Some(ref full) = ctx.full_screen_text {
+                if !full.trim().is_empty() {
+                    corpus_parts.push(full.trim());
+                }
+            }
+            let combined_corpus = corpus_parts.join("\n");
+            let matched_terms = if !combined_corpus.is_empty() {
+                match_screen_terms_for_transcript(raw_transcript, &combined_corpus)
+            } else {
+                Vec::new()
+            };
 
-            if !lines.is_empty() {
-                out.push_str("<context>\n");
-                out.push_str(&lines.join("\n"));
-                out.push_str("\n</context>\n");
+            if !matched_terms.is_empty() {
+                lines.push(format!(
+                    "On-screen terms matching spoken words (strongly prefer these exact spellings when phonetically similar): {}",
+                    matched_terms.join(", ")
+                ));
+            }
+
+            if let Some(snippet) = select_relevant_screen_snippet(
+                ctx.screen_context.as_deref(),
+                ctx.full_screen_text.as_deref(),
+                &matched_terms,
+                MAX_SCREEN_CONTEXT_CHARS,
+            ) {
+                lines.push(format!(
+                    "Visible screen text (for spelling/terminology reference only): {}",
+                    snippet
+                ));
             }
 
             if let Some(selected) = &ctx.selected_text {
                 let trimmed = selected.trim();
                 if !trimmed.is_empty() {
-                    out.push_str("<selected_text>\n");
-                    out.push_str(&truncate_chars(trimmed, MAX_SELECTED_TEXT_CHARS));
-                    out.push_str("\n</selected_text>\n");
+                    selected_block = Some(truncate_chars(trimmed, MAX_SELECTED_TEXT_CHARS));
                 }
             }
         }
+    }
+
+    if let Some(prev) = previous_cleaned_tail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "Preceding already-cleaned text (for continuity ONLY — DO NOT repeat it; output ONLY the cleaned version of <transcript>): {}",
+            truncate_chars(prev, 220)
+        ));
+    }
+
+    if !lines.is_empty() {
+        out.push_str("<context>\n");
+        out.push_str(&lines.join("\n"));
+        out.push_str("\n</context>\n");
+    }
+
+    if let Some(selected) = selected_block {
+        out.push_str("<selected_text>\n");
+        out.push_str(&selected);
+        out.push_str("\n</selected_text>\n");
     }
 
     out.push_str("<transcript>\n");
@@ -679,6 +765,421 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(max_chars).collect()
+    }
+}
+
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "that", "this", "with", "from", "have", "just", "like", "what", "when",
+    "where", "which", "while", "would", "could", "should", "about", "there", "their", "they",
+    "them", "then", "than", "into", "onto", "over", "under", "also", "very", "really", "actually",
+    "here", "said", "wrote", "screen", "window", "open", "your", "youre", "been", "being", "were",
+    "was", "are", "not", "but", "all", "any", "can", "did", "does", "done", "had", "has", "her",
+    "him", "his", "how", "its", "may", "now", "off", "one", "two", "our", "out", "own", "put",
+    "say", "see", "she", "too", "use", "way", "who", "why", "will", "yes", "yet", "you", "more",
+    "most", "much", "make", "made", "some", "such", "only", "same", "well", "even", "back", "good",
+    "want", "know", "think", "look", "work", "time", "file", "edit", "view", "help", "menu",
+    "close", "cancel", "save", "copy", "paste", "click", "button", "settings", "search",
+];
+
+fn is_stopword(lower: &str) -> bool {
+    STOPWORDS.contains(&lower)
+}
+
+/// Normalize a token into a rough English phonetic consonant skeleton so ASR homophones
+/// and phonetic slips (e.g. "jama" <-> "Gemma", "tripod" <-> "Tripo3D"/"TryPod",
+/// "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl") match reliably.
+pub fn phonetic_key(input: &str) -> String {
+    let lower: String = input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if lower.is_empty() {
+        return String::new();
+    }
+
+    // Map common English sound-alike digraphs/letters before collapsing vowels.
+    let replaced = lower
+        .replace("ph", "f")
+        .replace("wh", "v")
+        .replace("kn", "n")
+        .replace("wr", "r")
+        .replace("gh", "")
+        .replace("ck", "k")
+        .replace("qu", "k")
+        .replace("x", "ks")
+        .replace("ce", "se")
+        .replace("ci", "si")
+        .replace("cy", "si")
+        .replace('c', "k")
+        .replace('q', "k")
+        .replace('j', "g")
+        .replace('z', "s")
+        .replace('w', "v")
+        .replace('y', "i")
+        // Spoken single-digit words & digits in compound names like "Tripo3D" / "Gemma 3"
+        .replace("three", "3")
+        .replace("two", "2")
+        .replace("one", "1")
+        .replace("four", "4")
+        .replace("five", "5");
+
+    let mut out = String::with_capacity(replaced.len());
+    let mut prev: Option<char> = None;
+    for (idx, ch) in replaced.chars().enumerate() {
+        let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u');
+        // Keep the very first character (even if a vowel) and all consonants/digits;
+        // drop interior vowels and silent 'h' after a consonant.
+        if idx > 0 && (is_vowel || ch == 'h') {
+            continue;
+        }
+        if prev == Some(ch) {
+            continue;
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    out
+}
+
+fn is_distinctive_term(term: &str) -> bool {
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+    for (i, ch) in term.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            has_upper = true;
+            if i > 0 {
+                // Interior uppercase (CamelCase / PascalCase / acronyms) is strongly distinctive.
+                return true;
+            }
+        } else if ch.is_ascii_lowercase() {
+            has_lower = true;
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(ch, '.' | '-' | '_' | '/' | '+' | '#') {
+            has_symbol = true;
+        }
+    }
+    has_digit || has_symbol || (has_upper && has_lower) || has_upper
+}
+
+fn clean_token_edges(raw: &str) -> &str {
+    raw.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+}
+
+/// Extract candidate terms (1-word and 2-word distinctive phrases) from the on-screen
+/// corpus and rank those that phonetically or fuzzily match words spoken in `raw_transcript`.
+pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &str) -> Vec<String> {
+    use std::collections::HashSet;
+
+    // 1. Collect spoken unigrams & bigrams (with normalized alpha + phonetic keys).
+    let spoken_raw: Vec<String> = raw_transcript
+        .split_whitespace()
+        .map(clean_token_edges)
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| w.to_lowercase())
+        .collect();
+
+    if spoken_raw.is_empty() {
+        return Vec::new();
+    }
+
+    struct SpokenProbe {
+        norm: String,
+        phon: String,
+        is_bigram: bool,
+    }
+
+    let mut probes: Vec<SpokenProbe> = Vec::new();
+    let mut seen_probes: HashSet<String> = HashSet::new();
+
+    for w in &spoken_raw {
+        if w.chars().count() < 3 || is_stopword(w) || w.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let norm: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
+        if norm.len() >= 3 && seen_probes.insert(norm.clone()) {
+            let phon = phonetic_key(&norm);
+            probes.push(SpokenProbe {
+                norm,
+                phon,
+                is_bigram: false,
+            });
+        }
+    }
+
+    for pair in spoken_raw.windows(2) {
+        let combined = format!("{}{}", pair[0], pair[1]);
+        let norm: String = combined.chars().filter(|c| c.is_alphanumeric()).collect();
+        if norm.len() >= 4
+            && !(is_stopword(&pair[0]) && is_stopword(&pair[1]))
+            && seen_probes.insert(norm.clone())
+        {
+            let phon = phonetic_key(&format!("{} {}", pair[0], pair[1]));
+            probes.push(SpokenProbe {
+                norm,
+                phon,
+                is_bigram: true,
+            });
+        }
+    }
+
+    if probes.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Collect unique candidate terms (1-word and 2-word phrases) from the full display corpus.
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_cand: HashSet<String> = HashSet::new();
+
+    for line in screen_corpus.lines() {
+        let words: Vec<&str> = line
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '|' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+                    )
+            })
+            .map(clean_token_edges)
+            .filter(|w| {
+                let len = w.chars().count();
+                (3..=36).contains(&len) && w.chars().any(char::is_alphabetic)
+            })
+            .collect();
+
+        for &w in &words {
+            let lower = w.to_lowercase();
+            if is_stopword(&lower) {
+                continue;
+            }
+            if seen_cand.insert(lower) {
+                candidates.push(w.to_string());
+            }
+        }
+
+        // Also index 2-word phrases where at least one token is distinctive (e.g. "Gemma 3",
+        // "RTX 3070", "T3 Code", "Tripo 3D", "Next.js App").
+        for pair in words.windows(2) {
+            let p0 = pair[0];
+            let p1 = pair[1];
+            if p0.len() + p1.len() > 36 {
+                continue;
+            }
+            if is_distinctive_term(p0) || is_distinctive_term(p1) {
+                let phrase = format!("{p0} {p1}");
+                let lower = phrase.to_lowercase();
+                if seen_cand.insert(lower) {
+                    candidates.push(phrase);
+                }
+            }
+        }
+
+        if candidates.len() >= 1800 {
+            break;
+        }
+    }
+
+    // 3. Score each candidate against spoken probes.
+    let mut scored: Vec<(f64, String)> = Vec::new();
+    for cand in candidates {
+        let cand_norm: String = cand
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if cand_norm.len() < 3 {
+            continue;
+        }
+        let cand_alpha: String = cand_norm
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        let cand_phon = phonetic_key(&cand);
+        let distinctive = is_distinctive_term(&cand);
+        let cand_is_phrase = cand.contains(' ');
+
+        let mut best_score = 0.0_f64;
+
+        for probe in &probes {
+            // Length ratio guard prevents tiny words from accidentally matching huge strings.
+            let max_len = probe.norm.len().max(cand_norm.len()) as f64;
+            let min_len = probe.norm.len().min(cand_norm.len()) as f64;
+            if min_len / max_len < 0.50 {
+                continue;
+            }
+
+            let mut score = 0.0_f64;
+
+            // Exact normalized match (captures exact casing/digits/punctuation like "Tauri", "Tripo3D", "Gemma 3").
+            if probe.norm == cand_norm {
+                if distinctive || cand_is_phrase {
+                    score = 1.0;
+                } else {
+                    // Plain all-lowercase word already spelled identically doesn't need hinting.
+                    continue;
+                }
+            } else {
+                // Direct edit/Jaro-Winkler similarity (catches "tripod" <-> "Tripo3D" / "TryPod" / "Tripo").
+                let jw = strsim::jaro_winkler(&probe.norm, &cand_norm);
+                let lev = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
+
+                // Prefix/alpha similarity (e.g. "tripod" vs "tripo3d" -> alpha "tripo" vs "tripod").
+                let alpha_jw = if cand_alpha.len() >= 4 {
+                    let probe_alpha: String = probe
+                        .norm
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .collect();
+                    strsim::jaro_winkler(&probe_alpha, &cand_alpha)
+                } else {
+                    0.0
+                };
+
+                // Phonetic skeleton similarity (catches "jama 3" <-> "Gemma 3", "kaylith" <-> "Kaelith",
+                // "cube ctl" <-> "kubectl", "tripod" <-> "TryPod"/"Tripo3D").
+                let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
+                    if probe.phon == cand_phon && probe.phon.len() >= 2 {
+                        0.94
+                    } else {
+                        let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
+                        let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
+                        if p_jw >= 0.85 && p_lev >= 0.65 {
+                            0.86
+                        } else {
+                            0.0
+                        }
+                    }
+                } else {
+                    0.0
+                };
+
+                // Soundex agreement boosted by edit distance so unrelated same-soundex words don't leak.
+                let soundex_boost = if !probe.is_bigram
+                    && !cand_is_phrase
+                    && cand_alpha.len() >= 4
+                    && natural::phonetics::soundex(&probe.norm, &cand_alpha)
+                    && jw >= 0.72
+                {
+                    0.88
+                } else {
+                    0.0
+                };
+
+                let lexical = if jw >= 0.86 && lev >= 0.60 {
+                    jw * 0.6 + lev * 0.4
+                } else if alpha_jw >= 0.88 && distinctive {
+                    alpha_jw * 0.90
+                } else {
+                    0.0
+                };
+
+                score = lexical.max(phon_score).max(soundex_boost);
+                if distinctive && score > 0.0 {
+                    score += 0.04;
+                }
+            }
+
+            if score > best_score {
+                best_score = score;
+            }
+        }
+
+        // Only surface high-confidence matches (distinctive terms have a slightly friendlier bar).
+        let threshold = if distinctive { 0.82 } else { 0.89 };
+        if best_score >= threshold {
+            scored.push((best_score, cand));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.len().cmp(&a.1.len()))
+    });
+
+    let mut out = Vec::new();
+    let mut seen_out: HashSet<String> = HashSet::new();
+    for (_, term) in scored {
+        if seen_out.insert(term.to_lowercase()) {
+            out.push(term);
+            if out.len() >= MAX_MATCHED_SCREEN_TERMS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Build a compact `<context>` visible-screen snippet up to `max_chars` that prioritizes:
+/// 1) Lines from `full_screen_text` containing any phonetically matched term,
+/// 2) Focused-field UIA/accessibility `screen_context`,
+/// 3) Top distinctive lines from `full_screen_text`.
+fn select_relevant_screen_snippet(
+    screen_context: Option<&str>,
+    full_screen_text: Option<&str>,
+    matched_terms: &[String],
+    max_chars: usize,
+) -> Option<String> {
+    use std::collections::HashSet;
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_chars = 0usize;
+
+    let mut push_part = |raw: &str| {
+        if total_chars >= max_chars {
+            return;
+        }
+        let Some(clean) = normalize_snippet(raw, max_chars.saturating_sub(total_chars)) else {
+            return;
+        };
+        if clean.len() < 3 {
+            return;
+        }
+        if seen.insert(clean.to_lowercase()) {
+            total_chars += clean.chars().count() + 3;
+            parts.push(clean);
+        }
+    };
+
+    // 1. Prioritize lines from full-display OCR/windows containing matched terms.
+    if let Some(full) = full_screen_text {
+        if !matched_terms.is_empty() {
+            let needles: Vec<String> = matched_terms.iter().map(|t| t.to_lowercase()).collect();
+            for line in full.lines() {
+                let lower = line.to_lowercase();
+                if needles.iter().any(|n| lower.contains(n)) {
+                    push_part(line);
+                }
+                if total_chars >= max_chars / 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Include focused-field / UIA snippet.
+    if let Some(sc) = screen_context {
+        push_part(sc);
+    }
+
+    // 3. Fill remaining budget with top visible lines from full-display text.
+    if let Some(full) = full_screen_text {
+        for line in full.lines() {
+            if total_chars >= max_chars {
+                break;
+            }
+            push_part(line);
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        normalize_snippet(&parts.join(" | "), max_chars)
     }
 }
 
@@ -769,20 +1270,9 @@ fn capture_for_snapshot(
 
     let is_terminal = is_terminal_app(&app_name);
 
-    // 3. Privacy denylist check BEFORE touching UIA or selection!
+    // 3. Privacy denylist check BEFORE touching UIA, OCR, or selection!
     if is_privacy_redacted(&app_name, &window_title, &config.privacy_denylist) {
-        return ContextCapture {
-            app_name: String::new(),
-            window_title: String::new(),
-            category: AppCategory::Default,
-            resolved_tone: ToneStyle::Balanced,
-            resolved_profile_name: None,
-            resolved_custom_instructions: None,
-            screen_context: None,
-            selected_text: None,
-            redacted_for_privacy: true,
-            is_terminal,
-        };
+        return ContextCapture::redacted(is_terminal);
     }
 
     let category = classify_app(&app_name, &window_title);
@@ -951,18 +1441,44 @@ fn capture_for_snapshot(
     }
 
     if password_focused {
-        return ContextCapture {
-            app_name: String::new(),
-            window_title: String::new(),
-            category: AppCategory::Default,
-            resolved_tone: ToneStyle::Balanced,
-            resolved_profile_name: None,
-            resolved_custom_instructions: None,
-            screen_context: None,
-            selected_text: None,
-            redacted_for_privacy: true,
-            is_terminal,
-        };
+        return ContextCapture::redacted(is_terminal);
+    }
+
+    // 4d. Full-display native Windows OCR (Windows.Media.Ocr) + visible window titles.
+    // Runs off-thread while the user speaks (0 ms added to mic startup), capturing text
+    // across ALL visible windows on the active monitor (including windows open on top,
+    // Electron/browser panes, PDFs, and canvases) while masking any privacy-denylisted
+    // windows black before OCR.
+    let mut full_screen_text: Option<String> = None;
+    if config.screen_context_enabled {
+        let mut corpus_lines: Vec<String> = Vec::new();
+        if let Some(ref uia_text) = screen_context {
+            if !uia_text.trim().is_empty() {
+                corpus_lines.push(uia_text.trim().to_string());
+            }
+        }
+        if let Some((visible_titles, ocr_lines)) =
+            capture_display_ocr_windows(hwnd, &config.privacy_denylist)
+        {
+            for t in visible_titles {
+                if !corpus_lines.iter().any(|c| c.eq_ignore_ascii_case(&t)) {
+                    corpus_lines.push(t);
+                }
+            }
+            for line in ocr_lines {
+                if !corpus_lines.iter().any(|c| c == &line) {
+                    corpus_lines.push(line);
+                }
+            }
+        }
+        if !corpus_lines.is_empty() {
+            let full = truncate_chars(&corpus_lines.join("\n"), MAX_FULL_SCREEN_TEXT_CHARS);
+            if screen_context.as_ref().map(|s| s.len()).unwrap_or(0) < 200 {
+                screen_context =
+                    normalize_snippet(&corpus_lines.join(" | "), MAX_SCREEN_CONTEXT_CHARS);
+            }
+            full_screen_text = Some(full);
+        }
     }
 
     // 5. Optional safe Ctrl+C clipboard fallback for legacy apps that lack UIA TextPattern.
@@ -1004,7 +1520,327 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        full_screen_text: if config.screen_context_enabled {
+            full_screen_text
+        } else {
+            None
+        },
     }
+}
+
+/// Capture the active monitor containing `fg_hwnd`, black-mask any visible privacy-denylisted
+/// windows on that monitor, and run Windows built-in offline `Windows.Media.Ocr.OcrEngine` to
+/// extract all visible display text (including windows open on top and Electron/browser apps).
+#[cfg(windows)]
+fn capture_display_ocr_windows(
+    fg_hwnd: windows::Win32::Foundation::HWND,
+    privacy_denylist: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
+    use std::path::Path;
+    use std::time::Instant;
+    use windows::core::{BOOL, PWSTR};
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
+    };
+
+    let started = Instant::now();
+
+    // 1. Locate the monitor containing the foreground window.
+    let hmon = unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.0.is_null() {
+        return None;
+    }
+    let mut mon_info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
+        return None;
+    }
+    let mon = mon_info.rcMonitor;
+    let mon_w = mon.right - mon.left;
+    let mon_h = mon.bottom - mon.top;
+    if mon_w <= 0 || mon_h <= 0 || mon_w > 16384 || mon_h > 16384 {
+        return None;
+    }
+
+    // 2. Enumerate visible top-level windows on this monitor: collect safe titles and
+    // privacy-denylisted rectangles to black-mask before OCR.
+    struct EnumCtx<'a> {
+        mon: RECT,
+        denylist: &'a [String],
+        visible_titles: Vec<String>,
+        masked_rects: Vec<RECT>,
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 40 || h < 20 {
+            return BOOL(1);
+        }
+        // Check intersection with target monitor
+        let ix0 = rect.left.max(ctx.mon.left);
+        let iy0 = rect.top.max(ctx.mon.top);
+        let ix1 = rect.right.min(ctx.mon.right);
+        let iy1 = rect.bottom.min(ctx.mon.bottom);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return BOOL(1);
+        }
+
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        if title.is_empty() || title == "Recording" || title == "Program Manager" {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let proc_name = if pid != 0 {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(handle) if !handle.is_invalid() => {
+                    let mut path_buf = [0u16; 512];
+                    let mut size = path_buf.len() as u32;
+                    let name = if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_FORMAT(0),
+                        PWSTR(path_buf.as_mut_ptr()),
+                        &mut size,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+                        Path::new(&full)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .unwrap_or(full)
+                    } else {
+                        String::new()
+                    };
+                    let _ = CloseHandle(handle);
+                    name
+                }
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+
+        if is_privacy_redacted(&proc_name, &title, ctx.denylist) {
+            ctx.masked_rects.push(RECT {
+                left: ix0 - ctx.mon.left,
+                top: iy0 - ctx.mon.top,
+                right: ix1 - ctx.mon.left,
+                bottom: iy1 - ctx.mon.top,
+            });
+        } else if ctx.visible_titles.len() < 12
+            && !ctx
+                .visible_titles
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&title))
+        {
+            ctx.visible_titles.push(title);
+        }
+        BOOL(1)
+    }
+
+    let mut enum_ctx = EnumCtx {
+        mon,
+        denylist: privacy_denylist,
+        visible_titles: Vec::new(),
+        masked_rects: Vec::new(),
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut enum_ctx as *mut _ as isize),
+        )
+    };
+
+    // 3. Downscale if > OCR_MAX_WIDTH so 1440p/4K screens OCR quickly (~100-180 ms).
+    let (dst_w, dst_h) = if mon_w > OCR_MAX_WIDTH {
+        let scaled_h = ((mon_h as f64) * (OCR_MAX_WIDTH as f64) / (mon_w as f64)).round() as i32;
+        (OCR_MAX_WIDTH, scaled_h.max(1))
+    } else {
+        (mon_w, mon_h)
+    };
+
+    // 4. Capture the monitor into a top-down 32-bit BGRA DIBSection.
+    let bgra_bytes: Vec<u8> = unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return Some((enum_ctx.visible_titles, Vec::new()));
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.0.is_null() {
+            ReleaseDC(None, screen_dc);
+            return Some((enum_ctx.visible_titles, Vec::new()));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w,
+                biHeight: -dst_h, // Negative height = top-down DIB matching WinRT Bgra8
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp =
+            match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(b) if !b.0.is_null() && !bits_ptr.is_null() => b,
+                _ => {
+                    let _ = DeleteDC(mem_dc);
+                    ReleaseDC(None, screen_dc);
+                    return Some((enum_ctx.visible_titles, Vec::new()));
+                }
+            };
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+        let blt_ok = if dst_w == mon_w && dst_h == mon_h {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                dst_w,
+                dst_h,
+                Some(screen_dc),
+                mon.left,
+                mon.top,
+                SRCCOPY,
+            )
+            .is_ok()
+        } else {
+            let _ = SetStretchBltMode(mem_dc, HALFTONE);
+            StretchBlt(
+                mem_dc,
+                0,
+                0,
+                dst_w,
+                dst_h,
+                Some(screen_dc),
+                mon.left,
+                mon.top,
+                mon_w,
+                mon_h,
+                SRCCOPY,
+            )
+            .as_bool()
+        };
+
+        let total_bytes = (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(4);
+        let pixels = if blt_ok && total_bytes > 0 {
+            std::slice::from_raw_parts(bits_ptr as *const u8, total_bytes).to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        pixels
+    };
+
+    if bgra_bytes.is_empty() {
+        return Some((enum_ctx.visible_titles, Vec::new()));
+    }
+
+    // 5. Black-mask every privacy-denylisted window rectangle in the captured BGRA buffer!
+    let mut masked_bgra = bgra_bytes;
+    if !enum_ctx.masked_rects.is_empty() {
+        let sx = (dst_w as f64) / (mon_w as f64);
+        let sy = (dst_h as f64) / (mon_h as f64);
+        let stride = (dst_w as usize) * 4;
+        for r in &enum_ctx.masked_rects {
+            let x0 = ((r.left as f64 * sx).floor() as i32).clamp(0, dst_w) as usize;
+            let x1 = ((r.right as f64 * sx).ceil() as i32).clamp(0, dst_w) as usize;
+            let y0 = ((r.top as f64 * sy).floor() as i32).clamp(0, dst_h) as usize;
+            let y1 = ((r.bottom as f64 * sy).ceil() as i32).clamp(0, dst_h) as usize;
+            if x1 > x0 && y1 > y0 {
+                for y in y0..y1 {
+                    let row_start = y * stride + x0 * 4;
+                    let row_end = y * stride + x1 * 4;
+                    masked_bgra[row_start..row_end].fill(0);
+                }
+            }
+        }
+    }
+
+    // 6. Run Windows built-in offline WinRT OcrEngine on the BGRA SoftwareBitmap.
+    let mut ocr_lines: Vec<String> = Vec::new();
+    let ocr_res: windows::core::Result<()> = (|| {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+        let buffer = CryptographicBuffer::CreateFromByteArray(&masked_bgra)?;
+        let bitmap =
+            SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, dst_w, dst_h)?;
+        let result = engine.RecognizeAsync(&bitmap)?.get()?;
+        let lines = result.Lines()?;
+        let mut total_chars = 0usize;
+        for line in lines {
+            if total_chars >= MAX_FULL_SCREEN_TEXT_CHARS {
+                break;
+            }
+            let text = line.Text()?.to_string();
+            let trimmed = text.trim();
+            if trimmed.len() >= 2 {
+                total_chars += trimmed.chars().count() + 1;
+                ocr_lines.push(trimmed.to_string());
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = ocr_res {
+        log::debug!("Windows display OCR unavailable/failed: {e}");
+    } else {
+        log::debug!(
+            "Windows display OCR extracted {} lines ({} titles, {} masked rects) in {:?}",
+            ocr_lines.len(),
+            enum_ctx.visible_titles.len(),
+            enum_ctx.masked_rects.len(),
+            started.elapsed()
+        );
+    }
+
+    Some((enum_ctx.visible_titles, ocr_lines))
 }
 
 /// Safe Windows clipboard selection fallback: snapshots clipboard sequence number + text,
@@ -1903,18 +2739,7 @@ fn capture_for_snapshot(
     if (!app_name.is_empty() || !window_title.is_empty())
         && is_privacy_redacted(&app_name, &window_title, &config.privacy_denylist)
     {
-        return ContextCapture {
-            app_name: String::new(),
-            window_title: String::new(),
-            category: AppCategory::Default,
-            resolved_tone: ToneStyle::Balanced,
-            resolved_profile_name: None,
-            resolved_custom_instructions: None,
-            screen_context: None,
-            selected_text: None,
-            redacted_for_privacy: true,
-            is_terminal,
-        };
+        return ContextCapture::redacted(is_terminal);
     }
 
     let mut screen_context: Option<String> = None;
@@ -1923,18 +2748,7 @@ fn capture_for_snapshot(
     if config.screen_context_enabled || config.command_mode_enabled || app_name.is_empty() {
         let atspi = probe_atspi_linux(&app_name, &window_title, win_info.pid, config, deadline);
         if atspi.password_focused || atspi.redacted_for_privacy {
-            return ContextCapture {
-                app_name: String::new(),
-                window_title: String::new(),
-                category: AppCategory::Default,
-                resolved_tone: ToneStyle::Balanced,
-                resolved_profile_name: None,
-                resolved_custom_instructions: None,
-                screen_context: None,
-                selected_text: None,
-                redacted_for_privacy: true,
-                is_terminal,
-            };
+            return ContextCapture::redacted(is_terminal);
         }
         if app_name.is_empty() {
             if let Some(fallback_app) = atspi.fallback_app_name {
@@ -1949,6 +2763,27 @@ fn capture_for_snapshot(
         }
         screen_context = atspi.screen_context;
         selected_text = atspi.selected_text;
+    }
+
+    let mut full_screen_text: Option<String> = None;
+    if config.screen_context_enabled {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(ref sc) = screen_context {
+            if !sc.trim().is_empty() {
+                lines.push(sc.trim().to_string());
+            }
+        }
+        for title in capture_visible_window_titles_hyprland(&config.privacy_denylist) {
+            if !lines.iter().any(|l| l.eq_ignore_ascii_case(&title)) {
+                lines.push(title);
+            }
+        }
+        if !lines.is_empty() {
+            full_screen_text = Some(truncate_chars(
+                &lines.join("\n"),
+                MAX_FULL_SCREEN_TEXT_CHARS,
+            ));
+        }
     }
 
     if app_name.is_empty()
@@ -2000,7 +2835,68 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        full_screen_text: if config.screen_context_enabled {
+            full_screen_text
+        } else {
+            None
+        },
     }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_visible_window_titles_hyprland(denylist: &[String]) -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") else {
+        return Vec::new();
+    };
+    if sig.trim().is_empty() {
+        return Vec::new();
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let candidates = [
+        format!("{runtime_dir}/hypr/{sig}/.socket.sock"),
+        format!("/tmp/hypr/{sig}/.socket.sock"),
+    ];
+    for path in candidates {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(40)));
+            if stream.write_all(b"j/clients").is_ok() {
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() {
+                    if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&buf) {
+                        let mut titles = Vec::new();
+                        for c in arr {
+                            if c.get("mapped").and_then(|v| v.as_bool()) != Some(true)
+                                || c.get("hidden").and_then(|v| v.as_bool()) == Some(true)
+                            {
+                                continue;
+                            }
+                            let class = c.get("class").and_then(|s| s.as_str()).unwrap_or("");
+                            let title =
+                                c.get("title").and_then(|s| s.as_str()).unwrap_or("").trim();
+                            if title.is_empty() || is_privacy_redacted(class, title, denylist) {
+                                continue;
+                            }
+                            if !titles
+                                .iter()
+                                .any(|t: &String| t.eq_ignore_ascii_case(title))
+                            {
+                                titles.push(title.to_string());
+                                if titles.len() >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                        return titles;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(target_os = "macos")]
@@ -2336,18 +3232,7 @@ fn capture_for_snapshot(
         || (!bundle_id.is_empty()
             && is_privacy_redacted(&bundle_id, &window_title, &config.privacy_denylist))
     {
-        return ContextCapture {
-            app_name: String::new(),
-            window_title: String::new(),
-            category: AppCategory::Default,
-            resolved_tone: ToneStyle::Balanced,
-            resolved_profile_name: None,
-            resolved_custom_instructions: None,
-            screen_context: None,
-            selected_text: None,
-            redacted_for_privacy: true,
-            is_terminal,
-        };
+        return ContextCapture::redacted(is_terminal);
     }
 
     let mut category = classify_app(&app_name, &window_title);
@@ -2466,18 +3351,7 @@ fn capture_for_snapshot(
     }
 
     if password_focused {
-        return ContextCapture {
-            app_name: String::new(),
-            window_title: String::new(),
-            category: AppCategory::Default,
-            resolved_tone: ToneStyle::Balanced,
-            resolved_profile_name: None,
-            resolved_custom_instructions: None,
-            screen_context: None,
-            selected_text: None,
-            redacted_for_privacy: true,
-            is_terminal,
-        };
+        return ContextCapture::redacted(is_terminal);
     }
 
     // 4. Optional safe Cmd+C clipboard fallback when AXSelectedText is unavailable
@@ -2518,6 +3392,7 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        full_screen_text: None,
     }
 }
 
@@ -2632,6 +3507,7 @@ mod tests {
             selected_text: Some("make this text cleaner please".into()),
             redacted_for_privacy: false,
             is_terminal: false,
+            full_screen_text: None,
         };
 
         let msg = format_user_message_with_context("make it shorter", Some(&ctx));
@@ -2755,5 +3631,58 @@ mod tests {
         assert!(atspi_has_state(&states, ATSPI_STATE_ACTIVE));
         assert!(atspi_has_state(&states, ATSPI_STATE_FOCUSED));
         assert!(!atspi_has_state(&states, 5));
+    }
+
+    #[test]
+    fn matches_phonetic_and_fuzzy_terms_from_full_screen_ocr() {
+        let ocr_corpus = "\
+File Edit Selection View Go Run Terminal Help
+Top Window: Tripo3D Studio — 3D Mesh Generator
+Running Gemma 3 4B Instruct on RTX 3070
+Deploying with kubectl apply -f deployment.yaml
+Reviewer: Kaelith Vance
+";
+        let matched_tripod =
+            match_screen_terms_for_transcript("like i said tripod is open on top", ocr_corpus);
+        assert!(
+            matched_tripod.iter().any(|t| t == "Tripo3D"),
+            "expected Tripo3D in matched terms, got {:?}",
+            matched_tripod
+        );
+
+        let matched_gemma =
+            match_screen_terms_for_transcript("testing jama three on my computer", ocr_corpus);
+        assert!(
+            matched_gemma.iter().any(|t| t == "Gemma 3" || t == "Gemma"),
+            "expected Gemma 3 in matched terms, got {:?}",
+            matched_gemma
+        );
+
+        let matched_kaelith =
+            match_screen_terms_for_transcript("send the review to kaylith please", ocr_corpus);
+        assert!(
+            matched_kaelith.iter().any(|t| t == "Kaelith"),
+            "expected Kaelith in matched terms, got {:?}",
+            matched_kaelith
+        );
+
+        let matched_kubectl =
+            match_screen_terms_for_transcript("run cube ctl apply on staging", ocr_corpus);
+        assert!(
+            matched_kubectl.iter().any(|t| t == "kubectl"),
+            "expected kubectl in matched terms, got {:?}",
+            matched_kubectl
+        );
+
+        let ctx = ContextCapture {
+            app_name: "chrome.exe".into(),
+            window_title: "Chat".into(),
+            full_screen_text: Some(ocr_corpus.to_string()),
+            ..Default::default()
+        };
+        let msg = format_user_message_with_context("I opened tripod and jama three", Some(&ctx));
+        assert!(msg.contains("On-screen terms matching spoken words"));
+        assert!(msg.contains("Tripo3D"));
+        assert!(msg.contains("Gemma 3"));
     }
 }

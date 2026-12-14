@@ -177,10 +177,12 @@ fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool
 }
 
 async fn post_process_transcription(
+    app: &AppHandle,
     settings: &AppSettings,
     local_llm: Option<&Arc<LocalLlmManager>>,
     transcription: &str,
     captured_context: Option<&ContextCapture>,
+    session_id: Option<u64>,
 ) -> PostProcessOutcome {
     let request = PostProcessRequest {
         raw_transcript: transcription,
@@ -188,7 +190,16 @@ async fn post_process_transcription(
         dictionary_mappings: &settings.dictionary_mappings,
         context: captured_context,
     };
-    post_process::run_stage2(settings, local_llm, &request).await
+    if let (Some(sid), Some(speculative)) = (
+        session_id,
+        app.try_state::<Arc<post_process::SpeculativeCleaner>>(),
+    ) {
+        speculative
+            .finish_session_and_process(sid, settings, local_llm, &request)
+            .await
+    } else {
+        post_process::run_stage2(settings, local_llm, &request).await
+    }
 }
 
 pub(crate) struct ProcessedTranscription {
@@ -206,6 +217,25 @@ pub(crate) async fn process_transcription_output(
     post_process: bool,
     captured_context: Option<&ContextCapture>,
 ) -> ProcessedTranscription {
+    process_transcription_output_for_session(
+        app,
+        fallback_transcription,
+        raw_for_llm,
+        post_process,
+        captured_context,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn process_transcription_output_for_session(
+    app: &AppHandle,
+    fallback_transcription: &str,
+    raw_for_llm: &str,
+    post_process: bool,
+    captured_context: Option<&ContextCapture>,
+    session_id: Option<u64>,
+) -> ProcessedTranscription {
     let settings = get_settings(app);
     let mut final_text = fallback_transcription.to_string();
     let mut post_processed_text: Option<String> = None;
@@ -220,10 +250,12 @@ pub(crate) async fn process_transcription_output(
         let outcome = match tokio::time::timeout(
             POST_PROCESS_TIMEOUT,
             post_process_transcription(
+                app,
                 &settings,
                 local_llm.as_ref(),
                 raw_for_llm,
                 captured_context,
+                session_id,
             ),
         )
         .await
@@ -324,7 +356,7 @@ impl ShortcutAction for TranscribeAction {
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
         let settings = get_settings(app);
-        // Kick off Tier-2 active-window, UIA screen context, and selection capture off-thread.
+        // Kick off Tier-2 active-window, full-display OCR screen context, and selection capture off-thread.
         context::spawn_session_capture(
             Arc::clone(&SESSION_CONTEXT),
             session_id,
@@ -332,6 +364,14 @@ impl ShortcutAction for TranscribeAction {
             settings.context.clone(),
             app.clone(),
         );
+        // Arm real-time incremental Stage-2 cleanup for this recording session.
+        if self.post_process
+            || (settings.post_process_enabled && settings.post_process_primary_hotkey)
+        {
+            if let Some(speculative) = app.try_state::<Arc<post_process::SpeculativeCleaner>>() {
+                speculative.begin_session(session_id, Arc::clone(&SESSION_CONTEXT));
+            }
+        }
         let is_always_on = settings.always_on_microphone;
 
         let selected_model_info = app
@@ -618,17 +658,18 @@ impl ShortcutAction for TranscribeAction {
                                 raw_text.as_str()
                             };
                             let captured_context = if post_process {
-                                SESSION_CONTEXT.take_session(session_id, Duration::from_millis(150))
+                                SESSION_CONTEXT.take_session(session_id, Duration::from_millis(350))
                             } else {
                                 None
                             };
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(
+                                process_transcription_output_for_session(
                                     &ah,
                                     &transcription,
                                     llm_input,
                                     post_process,
                                     captured_context.as_ref(),
+                                    Some(session_id),
                                 ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
