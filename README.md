@@ -1,62 +1,86 @@
 # Mandy
 
-**A private, offline-first speech-to-text and smart dictation application with local LLM post-processing.**
+**A private, offline-first speech-to-text and smart dictation application — everything great about [Handy](https://github.com/cjpais/Handy), supercharged with real-time local AI cleanup, full-display screen recognition, selected-text editing, and smart formatting.**
 
-Mandy is a cross-platform desktop application built on [Handy](https://github.com/cjpais/Handy). Press a shortcut, speak naturally, and get clean, properly formatted text pasted directly into whatever app you are using. Both speech recognition and AI cleanup run on your own computer by default, while giving you full control to switch to an online provider whenever you want a larger model.
+Press a shortcut, speak naturally, and get clean, context-aware text pasted straight into whatever app you are using. Both speech recognition and AI cleanup run locally on your machine by default, with full freedom to switch to a cloud provider or hybrid failover whenever you choose.
 
-## Why Mandy?
+## Why Mandy Over Handy?
 
-- **Private by default**: Speech transcription and LLM cleanup run locally on your machine. Nothing leaves your computer unless you explicitly select an online provider.
-- **On-device AI post-processing**: Built-in managed `llama-server` sidecar removes filler words, fixes grammar and punctuation, formats lists, and resolves self-corrections using local quantized models on your GPU or CPU.
-- **Complete control over who reads your transcripts**: Keep everything local, or switch to **OpenAI**, **Anthropic**, **OpenRouter**, **Groq**, **Cerebras**, **Z.AI**, **AWS Bedrock (Mantle)**, **Apple Intelligence**, or a **Custom** endpoint when you need stronger model quality. Automatic failover keeps dictation working offline if a cloud provider is unreachable.
-- **Context-aware editing and spelling**: Uses active window metadata, optional on-screen hints, per-app tone profiles, and your Personal Dictionary so technical terms, names, and formatting match where you are typing.
-- **Works across your workflow**: Highlight existing text and speak a command to edit it in place, or configure clipboard handling to keep transcribed text ready for `Ctrl+V`.
+Upstream [Handy](https://github.com/cjpais/Handy) delivers great offline speech transcription, while leaving you with raw transcripts, minimal post-processing hooks, and no awareness of what is on your screen. **Mandy** turns that foundation into an intelligent, low-latency dictation assistant across **Windows**, **macOS**, and **Linux**:
+
+| Capability                     | Upstream Handy                                            | Mandy                                                                                                                                    |
+| :----------------------------- | :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| **Stage-2 AI Cleanup**         | Raw transcript (or basic prompt webhook)                  | Managed local `llama-server` sidecar (CUDA / Vulkan / Metal / CPU) + smart cleanup prompt with `4096`-token context & KV cache reuse     |
+| **Long Dictation Latency**     | Processes everything after recording stops                | **Real-time incremental cleanup** processes completed clauses while you speak so release only cleans the final tail                      |
+| **Screen & Term Recognition**  | None (ASR guesses spellings blindly)                      | **Full-display OCR (Windows) + visible window & accessibility context** with phonetic/fuzzy matching (`"tripod"` → `Tripo3D`)            |
+| **Numbers & Multipliers**      | Whatever ASR emits (`"one two three"`, `"hundred times"`) | Automatic numeral & multiplier formatting (`1, 2, 3`, `100x faster`, `5 minutes`) while preserving natural idioms (`"one of"`, `"once"`) |
+| **Tone & Context Awareness**   | Same formatting everywhere                                | **Per-app tone profiles** (Casual in chat, Formal in email/docs, Technical in editors/terminals) + custom rules                          |
+| **Selected-Text Edit Mode**    | Paste only                                                | Highlight text, hold shortcut, speak an instruction (_"make this shorter"_, _"turn into bullet points"_) to edit in place                |
+| **Personal Dictionary**        | Basic word hints on supported backends                    | Prompt-injected + **deterministic post-LLM spoken-to-written replacements** across every ASR model                                       |
+| **Privacy Guardrails**         | Basic local processing                                    | Password-field blocks, terminal `Ctrl+C` guards, and **pre-OCR black-out masking** of denylisted/private windows                         |
+| **Cloud Failover**             | Single provider                                           | **Bi-directional failover**: Cloud → Local `llama-server` offline fallback, and optional Local → Cloud fallback                          |
+| **Recording Overlay Controls** | Cancel button only                                        | **Clickable Finish button** (left teal indicator morphs into a stop square on hover) + Cancel (`×`) with zero focus stealing             |
+| **Visual Identity**            | Pink accent theme                                         | **Muted deep ocean-teal `oklch()` theme**, custom Mandy branding, and isolated `com.axyl.mandy` app data                                 |
 
 ## What Mandy Adds
 
-### Local LLM Post-Processing
+### Real-Time Local LLM Post-Processing
 
-Mandy runs a two-stage pipeline—local speech recognition followed by Stage-2 LLM cleanup—that works with any speech model (Qwen3-ASR, Parakeet, Whisper, Cohere Transcribe 2, Moonshine, etc.). You can configure it under **Settings > Post Process**:
+Mandy runs a two-stage pipeline—local speech recognition followed by Stage-2 LLM cleanup—that works seamlessly with any speech model (`Parakeet`, `Qwen3-ASR`, `Whisper`, `Cohere Transcribe 2`, `Moonshine`, `Canary`, `SenseVoice`, etc.). Configure it under **Settings > Post Process**:
 
-- **Managed `llama-server` sidecar**: Installs official `llama.cpp` server binaries across **Windows** (CUDA 12.4, Vulkan, CPU), **Linux** (CUDA 12.8, Vulkan, CPU on x64 and ARM64), and **macOS** (Apple Silicon Metal and Intel) and downloads quantized GGUF models directly in the app. You can also point to an external `llama-server`, Ollama, or LM Studio instance.
+- **Managed `llama-server` sidecar**: Downloads official `llama.cpp` binaries automatically across **Windows** (CUDA 12.4, Vulkan, CPU), **Linux** (CUDA 12.8, Vulkan, CPU on x64 and ARM64), and **macOS** (Apple Silicon Metal and Intel), plus in-app GGUF model downloads. You can also connect an external `llama-server`, Ollama, or LM Studio endpoint.
+- **Incremental real-time cleanup for long prompts**: On streaming and chunked ASR backends, Mandy cleans finished sentences and clauses incrementally in the background _while you are still speaking_ and updates the Live overlay in real time—drastically cutting post-release wait times on long dictations while safely re-running a full pass on Command Mode or mid-sentence self-corrections (_"wait no"_, _"actually"_, _"scratch that"_).
 - **Curated models tuned for 8 GB GPUs**:
-  - **Qwen3 4B (`Q4_K_M`)**: Balanced cleanup accuracy, self-correction handling, and speed (~2.9 GB VRAM).
-  - **Gemma 3 4B Instruct (`Q4_K_M`)**: Strong English prose and on-screen spelling accuracy (~2.9 GB VRAM).
-  - **Qwen2.5 3B Instruct (`Q4_K_M`)**: Fast non-thinking model with lower memory footprint (~2.4 GB VRAM).
-  - **Qwen3 1.7B (`Q4_K_M`)**: Lightweight option when running games or heavy GPU workloads (~1.5 GB VRAM).
-  - Custom `.gguf` files are also supported.
-- **Low-latency memory management**: Starts warming `llama-server` on keypress while you speak, keeps static instructions in the `system` prompt for KV-cache prefix reuse (`cache_prompt: true`), disables thinking tokens, enables Flash Attention + `Q8_0` KV-cache quantization by default, unloads idle models automatically (5 minutes by default), and terminates child servers cleanly on exit (Windows Job Objects / Linux `PR_SET_PDEATHSIG`) so VRAM is never leaked.
-- **Automatic cleanup on primary shortcut**: Runs Stage-2 cleanup automatically on your main dictation shortcut using the **Smart Dictation Cleanup** prompt.
+  - **Gemma 3 4B Instruct (`Q4_K_M`)**: Outstanding English prose, instruction following, and on-screen spelling rescue (~2.9 GB VRAM).
+  - **Qwen3 4B (`Q4_K_M`)**: Strong balanced cleanup accuracy and self-correction handling (~2.9 GB VRAM).
+  - **Qwen2.5 3B Instruct (`Q4_K_M`)**: Fast non-thinking model with a lighter memory footprint (~2.4 GB VRAM).
+  - **Qwen3 1.7B (`Q4_K_M`)**: Ultra-lightweight option when running heavy workloads (~1.5 GB VRAM).
+  - Custom `.gguf` models are supported too.
+- **Low-latency VRAM discipline**: Starts warming `llama-server` on keypress while you speak, defaults to a `4096`-token context window (`ctx_size`) with `cache_prompt: true` static system-prompt KV-cache reuse, Flash Attention + `Q8_0` KV-cache quantization, automatic idle unloading (5 minutes by default), and OS-enforced cleanup on exit (Windows Job Objects / Linux `PR_SET_PDEATHSIG`) so VRAM is never leaked.
 
-### Online Providers and Failover
+### Full-Display Screen Recognition & Phonetic Term Rescue
 
-When you want higher-capacity cloud models without keeping a local LLM loaded in VRAM, pick any supported provider in **Settings > Post Process** and add your API key.
+Never fight phonetic misspellings of project names, products, UI labels, or people's names written on your monitor:
 
-- **Cloud-to-local failover**: If a cloud provider is active and your network or API fails, Mandy falls back to your local `llama-server` (when installed) so dictation continues working offline.
-- **Local-to-cloud fallback**: Optionally set a cloud fallback provider when using local mode in case the local server is stopped or times out.
+- **Full-display capture + native OS accessibility**:
+  - **Windows**: Captures the active monitor off-thread via Win32 GDI + offline **WinRT `Windows.Media.Ocr.OcrEngine`** (scanning all visible windows, not just the focused box), collects visible window titles, and reads focused UI Automation context.
+  - **macOS**: Reads active app/window metadata and focused elements via `NSWorkspace` and `AXUIElement` (with AppleScript fallback).
+  - **Linux**: Reads active and visible windows via **Hyprland / Sway / X11** and focused elements via **AT-SPI2**.
+- **Pre-OCR privacy masking**: Before OCR runs on Windows, any visible window matching your privacy denylist (1Password, Bitwarden, KeePass, LastPass, Dashlane, Enpass, Proton Pass, Incognito/InPrivate browser windows, UAC prompts, etc.) is painted out with a solid black rectangle so private credentials are never read or sent to any LLM. Password fields (`IsPassword` / `AXSecureTextField` / `ATSPI_ROLE_PASSWORD_TEXT`) are always skipped.
+- **Post-ASR phonetic & fuzzy matching**: After transcription completes, Mandy matches spoken words and bigrams against every visible term on your display using phonetic skeletons, Soundex, Jaro-Winkler, and Levenshtein similarity—surfacing likely on-screen matches (such as `"tripod"` → `Tripo3D`, `"kaylith"` → `Kaelith`) directly to Stage 2 so the exact spelling on screen wins.
 
-### Context Awareness, Style Profiles, and Edit Mode
+### Smart Formatting, Digits & Multipliers, Personal Dictionary
+
+- **Crisp numbers and multipliers**: Automatically formats lists and quantities as digits (_"one, two, or three"_ → **`1, 2, or 3`**, _"five minutes"_ → **`5 minutes`**, _"fifty percent"_ → **`50%`**) and multipliers cleanly (_"one hundred times faster"_ → **`100x faster`**), backed by a deterministic post-LLM normalizer that leaves natural English idioms (_"one of the best"_, _"once"_, _"someone"_) untouched.
+- **Personal Dictionary**: Add preferred spellings or explicit spoken-to-written rules (e.g., `"cube ctl"` → `"kubectl"`). Entries are injected into the Stage-2 prompt, passed to ASR backends that support biasing, and enforced deterministically after LLM output.
+- **Keep transcripts on clipboard (`Ctrl+V`)**: By default, Mandy restores your previous clipboard after pasting. Switch **Settings > Advanced > Clipboard Handling** to **Copy to Clipboard** to keep the cleaned final text on your clipboard so `Ctrl+V` works anywhere—even if no text field was focused while you spoke.
+
+### Per-App Tone Profiles & Selected-Text Edit Mode
 
 Configure these options under **Settings > Post Process > Context & Smart Editing**:
 
-- **Active window and on-screen context**: Captures the active app and window title at keypress and reads a bounded snippet (`<= 600` characters, `<= 120 ms` off-thread) using native OS accessibility APIs (**Windows UI Automation**, **macOS `NSWorkspace` / `AXUIElement`**, and **Linux Hyprland/Sway/X11 + AT-SPI2**) to pick up exact spellings of names, projects, and technical terms visible on screen without delaying audio capture.
-- **Selected-text edit mode**: If text is selected when you press your shortcut, Mandy captures the selection and treats your speech as an editing instruction (such as _"make this shorter"_, _"fix grammar"_, or _"turn into bullet points"_). An optional legacy clipboard (`Ctrl+C` / `Cmd+C`) fallback is available for apps that do not expose accessibility text selections, and is automatically blocked inside terminal emulators across Windows, macOS, and Linux.
-- **Per-app tone profiles**: Automatically applies **Casual** tone in chat apps, **Formal** in email/docs, and **Technical** in editors/terminals, alongside custom rules you can define by process name, bundle ID, or window title.
-- **Privacy denylist and password guards**: Password fields (`IsPassword` / `AXSecureTextField` / `ATSPI_ROLE_PASSWORD_TEXT`) and denylisted apps or private browser windows (1Password, Bitwarden, KeePass, LastPass, Dashlane, Enpass, Proton Pass, Incognito/InPrivate, UAC prompts, etc.) are always excluded from screen and selection reads.
+- **Automatic tone & formatting profiles**: Adapts style to the app you are typing into—**Casual** in chat apps (`Slack`, `Discord`, `WhatsApp`, `Teams`), **Formal** in email and documents (`Gmail`, `Outlook`, `Notion`, `Word`), and **Technical** in code editors and terminals (`VS Code`, `Cursor`, `T3 Code`, terminals)—plus custom per-app rules matched by executable name, bundle ID, or window title.
+- **Highlight-to-edit Command Mode**: Select existing text anywhere, trigger your shortcut, and speak a transformation (_"make this shorter and more casual"_, _"fix grammar"_, _"turn this into bullet points"_). Mandy reads the selection silently via OS accessibility APIs without touching your clipboard and pastes the rewritten result in place. An optional clipboard fallback for legacy apps is available and strictly blocked inside terminal emulators so `Ctrl+C` never interrupts a running shell process.
 
-### Personal Dictionary and Clipboard Control
+### Clickable Recording Overlay Controls
 
-- **Personal Dictionary**: Add preferred spellings or spoken-to-written replacements (e.g., `"cube ctl"` -> `"kubectl"`). Entries are provided in the prompt and applied deterministically after LLM output so exact terms always come through cleanly.
-- **Keep transcripts on clipboard (`Ctrl+V`)**: By default, Mandy restores your previous clipboard after pasting into a text field. To keep the cleaned transcript on your clipboard so you can paste it anywhere with `Ctrl+V` (including when no text box was focused), set **Settings > Advanced > Clipboard Handling** to **Copy to Clipboard**.
+- **Finish or cancel with your mouse**: During recording, click the **left teal indicator dot** (which morphs into a stop square on hover) in the floating pill to finish and transcribe immediately—just like releasing or re-tapping your shortcut—without stealing focus from your active app, or click `×` on the right to cancel.
+
+### Online Providers & Bi-Directional Failover
+
+Prefer zero local LLM VRAM usage or larger 70B–120B cloud models? Select **OpenAI**, **Anthropic**, **OpenRouter**, **Groq**, **Cerebras**, **Z.AI**, **AWS Bedrock (Mantle)**, **Apple Intelligence**, or any **Custom** OpenAI-compatible endpoint in **Settings > Post Process**:
+
+- **Cloud-to-local offline failover**: If your active cloud provider is offline or rate-limited, Mandy automatically falls back to your local `llama-server` (when installed) so dictation keeps working seamlessly.
+- **Local-to-cloud fallback**: Optionally configure a cloud fallback when running in local mode if your local server is stopped or times out.
 
 ## Quick Start
 
 ### Installation
 
-1. Download the latest installer for Windows (`.exe` / `.msi`), macOS (`.dmg`), or Linux (`.AppImage` / `.deb` / `.rpm`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
-2. Install and launch Mandy, then grant microphone and accessibility permissions if prompted.
-3. Open **Settings > Models** and download a speech model (such as Parakeet Unified English 0.6B, Qwen3-ASR 0.6B, or Whisper).
-4. Open **Settings > Post Process** to install `llama-server` and download a local LLM, or configure a cloud provider.
+1. Download the latest installer for **Windows** (`.exe` / `.msi`), **macOS** (`.dmg`), or **Linux** (`.AppImage` / `.deb` / `.rpm`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
+2. Install and launch **Mandy**, granting microphone and accessibility permissions when prompted.
+3. Open **Settings > Models** and download a speech model (such as `Parakeet Unified EN 0.6B`, `Qwen3-ASR 0.6B`, or `Whisper`).
+4. Open **Settings > Post Process** to install `llama-server` and download a local LLM (e.g., `Gemma 3 4B`), or configure a cloud provider.
 5. Set your keyboard shortcut in **Settings > General** and start dictating.
 
 Mandy stores its settings, database, local models, and logs separately from upstream Handy under `com.axyl.mandy`:
@@ -77,27 +101,27 @@ bun install
 bun run tauri dev
 ```
 
-## Core Dictation Features (from Handy)
+## Core Dictation Engine (from Handy)
 
-Mandy retains Handy's cross-platform speech capture, desktop integration, and utility tooling:
+Mandy retains all of Handy's cross-platform speech capture, desktop integration, and utility tooling:
 
-- **Configurable shortcuts**: Hold to record and release to stop, or tap to toggle recording on and off (Hold-only and Toggle-only modes are also supported).
+- **Configurable shortcuts**: Hold-to-record, tap-to-toggle, or dedicated Hold-only / Toggle-only bindings.
 - **Silero VAD**: Filters silence before transcription.
-- **Wide ASR model catalog**: Supports Whisper (`Tiny` / `Small` / `Medium` / `Large v3` / `Large v3 Turbo`), Parakeet (`Unified EN 0.6B`, `TDT 0.6B v3`, `Nemotron Streaming`), Qwen3-ASR (`0.6B`, `1.7B`), Cohere Transcribe 2, Canary, Moonshine, SenseVoice, Granite Speech, Voxtral, and custom Whisper GGML `.bin` models placed in `{app_data_dir}/models/`.
-- **History and audio recordings**: Browse past transcriptions and replay saved audio locally.
-- **Pasting and overlay**: Supports clipboard paste (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`), direct typing, optional auto-submit, reliable clipboard restoration (`Reliable Paste (Beta)` in Debug mode), external script output, a recording overlay, and audio feedback.
-- **Cross-platform support**: Works on Windows, macOS, and Linux.
+- **Broad ASR model catalog**: Supports Whisper (`Tiny` / `Small` / `Medium` / `Large v3` / `Large v3 Turbo`), Parakeet (`Unified EN 0.6B`, `TDT 0.6B v3`, `Nemotron Streaming`), Qwen3-ASR (`0.6B`, `1.7B`), Cohere Transcribe 2, Canary, Moonshine, SenseVoice, Granite Speech, Voxtral, and custom Whisper GGML `.bin` models placed in `{app_data_dir}/models/`.
+- **History & audio playback**: Browse past transcriptions alongside saved audio locally.
+- **Pasting & feedback**: Supports clipboard paste (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`), direct typing, optional auto-submit, reliable clipboard restoration (`Reliable Paste (Beta)` in Debug mode), live or minimal floating overlay, and sound cues.
+- **Cross-platform support**: Works natively on Windows, macOS, and Linux.
 
 ### Debug Mode
 
-Access Debug settings for troubleshooting, reliable paste, and paste timing delays by pressing:
+Open Debug settings for troubleshooting, reliable paste, and paste timing delays by pressing:
 
 - **macOS**: `Cmd+Shift+D`
 - **Windows/Linux**: `Ctrl+Shift+D`
 
 ### CLI Parameters
 
-Command-line flags work on Windows, macOS, and Linux for controlling a running instance, customizing startup behavior, or running headless file transcriptions (note that the executable filename remains `handy` / `handy.exe`):
+Command-line flags work on Windows, macOS, and Linux for controlling a running instance, customizing startup behavior, or running headless transcriptions (note that the binary filename remains `handy` / `handy.exe`):
 
 ```bash
 handy --toggle-transcription    # Toggle recording on/off
@@ -114,21 +138,21 @@ handy --help                    # Show all available flags
 
 ### Transcription Hook
 
-On macOS and Linux, you can run a custom script before Mandy pastes text by placing an executable at `hooks/transcription` inside Mandy's app data folder (`~/Library/Application Support/com.axyl.mandy/` on macOS, `~/.local/share/com.axyl.mandy/` on Linux). Mandy writes the final post-processed text to stdin and pastes stdout (with a 30-second timeout; empty output cancels pasting).
+On macOS and Linux, you can run a custom script before Mandy pastes text by placing an executable at `hooks/transcription` inside Mandy's data directory (`~/Library/Application Support/com.axyl.mandy/` on macOS, `~/.local/share/com.axyl.mandy/` on Linux). Mandy passes the final post-processed text via stdin and pastes stdout (with a 30-second timeout; empty output cancels pasting).
 
 ## Known Issues & Troubleshooting
 
 ### Administrator Apps (Windows)
 
-Windows does not let non-elevated apps paste or capture global shortcuts into applications running as Administrator. To dictate into elevated apps, run Mandy as Administrator as well.
+Windows does not allow non-elevated apps to capture global shortcuts or paste into applications running as Administrator. To dictate into elevated apps, run Mandy as Administrator as well.
 
 ### Previous Clipboard Content Is Pasted Instead of the Transcription
 
-If the transcription is correct in **History** but pasting inserts older clipboard content under load, open Debug mode (`Cmd+Shift+D` on macOS, `Ctrl+Shift+D` on Windows/Linux) and try **Reliable Paste (Beta)** (macOS/Windows) or increase **Paste Delay (After)**.
+If the transcription is correct in **History** but pasting inserts older clipboard content under load, open Debug mode (`Cmd+Shift+D` on macOS, `Ctrl+Shift+D` on Windows/Linux) and enable **Reliable Paste (Beta)** (macOS/Windows) or increase **Paste Delay (After)**.
 
 ### Vulkan Overlays and Capture Tools on Windows (`HANDY_KEEP_VULKAN_IMPLICIT_LAYERS`)
 
-Mandy asks the Windows Vulkan loader to skip implicit layers by default to avoid crashes from third-party game overlay and capture hooks. GPU acceleration stays enabled. To opt out for debugging, quit Mandy completely and launch it from PowerShell with:
+Mandy asks the Windows Vulkan loader to skip implicit layers by default to avoid crashes from third-party game overlay and capture hooks while keeping GPU acceleration enabled. To opt out for debugging, quit Mandy completely and launch it from PowerShell with:
 
 ```powershell
 $env:HANDY_KEEP_VULKAN_IMPLICIT_LAYERS = "1"
@@ -138,7 +162,7 @@ $env:HANDY_KEEP_VULKAN_IMPLICIT_LAYERS = "1"
 ### Linux Notes
 
 - **Text input tools**: Clipboard and direct typing on Linux use `xdotool` (X11), `wtype` (Wayland), or `dotool` / `ydotool`.
-- **Runtime dependency**: Ensure `libgtk-layer-shell0` (Ubuntu/Debian) or `gtk-layer-shell` (Fedora/Arch) is installed. Set `HANDY_NO_GTK_LAYER_SHELL=1` if the overlay causes issues under a Wayland compositor, or `Overlay Position: None` in **Settings > Advanced** if focus steals prevent pasting.
+- **Runtime dependency**: Ensure `libgtk-layer-shell0` (Ubuntu/Debian) or `gtk-layer-shell` (Fedora/Arch) is installed. Set `HANDY_NO_GTK_LAYER_SHELL=1` if the overlay causes issues under your Wayland compositor, or set **Overlay Position: None** in **Settings > Advanced**.
 - **Wayland shortcuts**: Bind global shortcuts in GNOME, KDE, Sway, or Hyprland to `handy --toggle-transcription`, `handy --toggle-post-process`, or `pkill -USR2 -n handy`.
 
 ## Verify Release Signatures
@@ -164,9 +188,9 @@ minisign -Vm "$ARTIFACT" -p mandy.pub -x "$ARTIFACT.minisig"
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file for details.
+MIT License — see [LICENSE](LICENSE) for details.
 
-Mandy is built on top of [Handy](https://github.com/cjpais/Handy) (MIT) by [@cjpais](https://github.com/cjpais) and contributors, using its own name, icons, theme, and bundle identifier (`com.axyl.mandy`).
+Mandy is built on top of [Handy](https://github.com/cjpais/Handy) (MIT) by [@cjpais](https://github.com/cjpais) and contributors, using its own name, icons, deep ocean-teal theme, and bundle identifier (`com.axyl.mandy`).
 
 ## Acknowledgments
 
