@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" fill="none" role="img" aria-label="Pipeline: any speech model feeds one ASR-agnostic clean-up stage, which pastes into the active app">
+  <defs>
+    <linearGradient id="stageA" x1="0" y1="0" x2="320" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1b2526" />
+      <stop offset="1" stop-color="#151d1e" />
+    </linearGradient>
+    <linearGradient id="stageB" x1="440" y1="60" x2="880" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22302f" />
+      <stop offset="1" stop-color="#182223" />
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 1 9 5 0 9" fill="none" stroke="#4d8f8f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+
+  <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <!-- Stage 1 -->
+    <rect x="40" y="90" width="300" height="240" rx="18" fill="url(#stageA)" stroke="#388989" stroke-opacity="0.24" />
+    <text x="68" y="132" fill="#7f9696" font-size="13" font-weight="600" letter-spacing="1.4">STAGE 1 · SPEECH</text>
+    <text x="68" y="164" fill="#f4f8f8" font-size="21" font-weight="600" letter-spacing="-0.3">Any ASR model</text>
+    <text x="68" y="190" fill="#93aaaa" font-size="15">Pick the recognizer you like.</text>
+    <g fill="#b6cbcb" font-size="15">
+      <circle cx="73" cy="219" r="3" fill="#4d8f8f" /><text x="88" y="224">Parakeet · Qwen3-ASR</text>
+      <circle cx="73" cy="247" r="3" fill="#4d8f8f" /><text x="88" y="252">Whisper · Moonshine</text>
+      <circle cx="73" cy="275" r="3" fill="#4d8f8f" /><text x="88" y="280">Canary · SenseVoice</text>
+      <circle cx="73" cy="303" r="3" fill="#4d8f8f" /><text x="88" y="308">Cohere · Granite · Voxtral</text>
+    </g>
+
+    <!-- arrow -->
+    <path d="M352 210h64" stroke="#4d8f8f" stroke-width="1.6" marker-end="url(#arrow)" />
+    <text x="384" y="196" fill="#7f9696" font-size="12" text-anchor="middle">transcript</text>
+
+    <!-- Stage 2 -->
+    <rect x="428" y="60" width="452" height="300" rx="18" fill="url(#stageB)" stroke="#4d8f8f" stroke-opacity="0.45" />
+    <text x="460" y="102" fill="#7fb8b8" font-size="13" font-weight="600" letter-spacing="1.4">STAGE 2 · CLEANUP</text>
+    <text x="460" y="136" fill="#f4f8f8" font-size="22" font-weight="600" letter-spacing="-0.3">One local LLM stage</text>
+    <text x="460" y="162" fill="#a5bcbc" font-size="15">Identical for every recognizer above.</text>
+
+    <g fill="#cddddd" font-size="15">
+      <circle cx="466" cy="191" r="3" fill="#5fb3b3" /><text x="482" y="196">Fillers, stutters, false starts</text>
+      <circle cx="466" cy="217" r="3" fill="#5fb3b3" /><text x="482" y="222">Mid-sentence self-corrections</text>
+      <circle cx="466" cy="243" r="3" fill="#5fb3b3" /><text x="482" y="248">Digits, lists, multipliers</text>
+      <circle cx="466" cy="269" r="3" fill="#5fb3b3" /><text x="482" y="274">Personal dictionary</text>
+      <circle cx="466" cy="295" r="3" fill="#5fb3b3" /><text x="482" y="300">On-screen term rescue</text>
+      <circle cx="466" cy="321" r="3" fill="#5fb3b3" /><text x="482" y="326">Per-app tone · command mode</text>
+    </g>
+
+    <text x="736" y="196" fill="#93aaaa" font-size="13">llama-server</text>
+    <text x="736" y="222" fill="#93aaaa" font-size="13">3B–4B Q4_K_M</text>
+    <text x="736" y="248" fill="#93aaaa" font-size="13">~300–600 ms</text>
+    <text x="736" y="274" fill="#93aaaa" font-size="13">warm KV cache</text>
+
+    <!-- arrow -->
+    <path d="M904 210h64" stroke="#4d8f8f" stroke-width="1.6" marker-end="url(#arrow)" />
+    <text x="936" y="196" fill="#7f9696" font-size="12" text-anchor="middle">paste</text>
+
+    <!-- Active app -->
+    <rect x="980" y="112" width="180" height="196" rx="18" fill="url(#stageA)" stroke="#388989" stroke-opacity="0.24" />
+    <text x="1006" y="152" fill="#7f9696" font-size="13" font-weight="600" letter-spacing="1.4">ACTIVE APP</text>
+    <text x="1006" y="184" fill="#f4f8f8" font-size="19" font-weight="600" letter-spacing="-0.2">Send-ready</text>
+    <text x="1006" y="208" fill="#f4f8f8" font-size="19" font-weight="600" letter-spacing="-0.2">text, in place</text>
+    <g fill="#a5bcbc" font-size="14">
+      <text x="1006" y="244">Slack · Discord</text>
+      <text x="1006" y="268">Gmail · Notion</text>
+      <text x="1006" y="292">VS Code · terminals</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28" role="img" aria-label="Privacy guardrails">
+  <rect width="28" height="28" rx="8" fill="#267d7f" />
+  <g fill="none" stroke="#f4f8f8" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 5.2 20.6 7.6v5c0 4.2-2.8 6.9-6.6 8.3-3.8-1.4-6.6-4.1-6.6-8.3v-5Z" />
+    <path d="m10.8 13.7 2.2 2.2 4-4.3" />
+  </g>
+</svg>

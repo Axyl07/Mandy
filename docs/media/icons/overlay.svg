@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28" role="img" aria-label="Recording overlay controls">
+  <rect width="28" height="28" rx="8" fill="#267d7f" />
+  <rect x="3.6" y="9" width="20.8" height="10" rx="5" fill="#16262a" />
+  <circle cx="8.6" cy="14" r="1.8" fill="#f4f8f8" />
+  <path d="M12.6 14h1.8M16.2 11.9v4.2" fill="none" stroke="#f4f8f8" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.8" />
+  <rect x="18.9" y="12.4" width="3.4" height="3.4" rx="0.9" fill="#f4f8f8" fill-opacity="0.9" />
+</svg>

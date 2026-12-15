@@ -1,8 +1,49 @@
-# Mandy
+<div align="center">
+
+<img src="docs/media/banner.svg" alt="Mandy — local-first dictation with an AI cleanup stage" width="100%" />
+
+[![Latest release](https://img.shields.io/badge/download-latest-267d7f?style=flat-square&labelColor=191f20&logo=github&logoColor=f4f8f8)](https://github.com/Axyl07/Mandy/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-267d7f?style=flat-square&labelColor=191f20)](#quick-start)
+[![Stack](https://img.shields.io/badge/stack-Tauri%202%20%C2%B7%20Rust%20%C2%B7%20React-267d7f?style=flat-square&labelColor=191f20)](#development-setup)
+[![Local first](https://img.shields.io/badge/local--first-offline%20by%20default-267d7f?style=flat-square&labelColor=191f20)](#what-mandy-adds)
+[![License](https://img.shields.io/badge/license-MIT-267d7f?style=flat-square&labelColor=191f20)](LICENSE)
 
 **A private, offline-first speech-to-text and smart dictation application built on [Handy](https://github.com/cjpais/Handy) — adding real-time local AI cleanup, full-display screen recognition, selected-text editing, and smart formatting to bridge the last mile from raw transcripts to send-ready text.**
 
 Press a shortcut, speak naturally, and get clean, context-aware text pasted straight into whatever app you are using. Both speech recognition and AI cleanup run locally on your machine by default, with full freedom to switch to a cloud provider or hybrid failover whenever you choose.
+
+</div>
+
+---
+
+## Contents
+
+- [How Mandy Works](#how-mandy-works)
+- [Closing the Last Mile Beyond Handy](#closing-the-last-mile-beyond-handy)
+- [Screenshots](#screenshots)
+- [What Mandy Adds](#what-mandy-adds)
+  - [Real-Time Local LLM Post-Processing](#real-time-local-llm-post-processing)
+  - [Full-Display Screen Recognition & Phonetic Term Rescue](#full-display-screen-recognition--phonetic-term-rescue)
+  - [Smart Formatting, Digits & Multipliers, Personal Dictionary](#smart-formatting-digits--multipliers-personal-dictionary)
+  - [Per-App Tone Profiles & Selected-Text Edit Mode](#per-app-tone-profiles--selected-text-edit-mode)
+  - [Clickable Recording Overlay Controls](#clickable-recording-overlay-controls)
+  - [Online Providers & Bi-Directional Failover](#online-providers--bi-directional-failover)
+- [Quick Start](#quick-start)
+- [Core Dictation Engine (from Handy)](#core-dictation-engine-from-handy)
+- [Known Issues & Troubleshooting](#known-issues--troubleshooting)
+- [Verify Release Signatures](#verify-release-signatures)
+- [License](#license)
+- [Acknowledgments](#acknowledgments)
+
+---
+
+## How Mandy Works
+
+Mandy keeps a strict two-stage pipeline, and the second stage is deliberately **ASR-agnostic**. Whatever speech model you pick in Handy, its raw transcript flows through the same cleanup, context-awareness, personal dictionary, and Command Mode logic. ASR-specific extras — such as passing custom vocabulary into Whisper's `initial_prompt`, or using streaming when a backend supports it — are optional adapter capabilities, never hard dependencies, so you can swap speech models at any time without changing how cleanup behaves.
+
+<img src="docs/media/pipeline.svg" alt="Pipeline diagram: any ASR model feeds one ASR-agnostic local LLM cleanup stage, which pastes into the active app" width="100%" />
+
+---
 
 ## Closing the Last Mile Beyond Handy
 
@@ -22,9 +63,33 @@ Press a shortcut, speak naturally, and get clean, context-aware text pasted stra
 | **Recording Overlay Controls** | Cancel button only                                            | **Clickable Finish button** (left teal indicator morphs into a stop square on hover) + Cancel (`×`) with zero focus stealing             |
 | **Visual Identity**            | Pink accent theme                                             | **Muted deep ocean-teal `oklch()` theme**, custom Mandy branding, and isolated `com.axyl.mandy` app data                                 |
 
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/screenshots/settings-post-process.png" alt="Mandy Settings — Post Process: managed llama-server, curated local cleanup models, idle auto-unload" /></td>
+    <td width="50%"><img src="docs/media/screenshots/settings-context.png" alt="Mandy Settings — Context & Smart Editing: active window awareness, on-screen hints, selected-text edit mode, per-app tone profiles" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><strong>Settings → Post Process</strong> — managed <code>llama-server</code>, curated 8 GB GPU models, idle auto-unload.</sub></td>
+    <td align="center"><sub><strong>Settings → Context &amp; Smart Editing</strong> — screen context, edit mode, tone profiles, privacy denylist.</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="72%" valign="top"><img src="docs/media/screenshots/settings-models.png" alt="Mandy Settings — Models: local speech models and registry, including models discovered on this computer" /></td>
+    <td width="28%" valign="middle" align="center"><img src="docs/media/screenshots/overlay-pill.png" alt="Mandy recording overlay pill with teal finish dot, live waveform, and cancel button" width="240" /><br /><sub><strong>Recording overlay pill</strong> — teal finish button, live waveform, cancel.</sub></td>
+  </tr>
+</table>
+
+---
+
 ## What Mandy Adds
 
-### Real-Time Local LLM Post-Processing
+### <img src="docs/media/icons/llm.svg" alt="" width="22" height="22" /> Real-Time Local LLM Post-Processing
 
 Mandy runs a two-stage pipeline—local speech recognition followed by Stage-2 LLM cleanup—that works seamlessly with any speech model (`Parakeet`, `Qwen3-ASR`, `Whisper`, `Cohere Transcribe 2`, `Moonshine`, `Canary`, `SenseVoice`, etc.). Configure it under **Settings > Post Process**:
 
@@ -38,7 +103,7 @@ Mandy runs a two-stage pipeline—local speech recognition followed by Stage-2 L
   - Custom `.gguf` models are supported too.
 - **Low-latency VRAM discipline**: Starts warming `llama-server` on keypress while you speak, defaults to a `4096`-token context window (`ctx_size`) with `cache_prompt: true` static system-prompt KV-cache reuse, Flash Attention + `Q8_0` KV-cache quantization, automatic idle unloading (5 minutes by default), and OS-enforced cleanup on exit (Windows Job Objects / Linux `PR_SET_PDEATHSIG`) so VRAM is never leaked.
 
-### Full-Display Screen Recognition & Phonetic Term Rescue
+### <img src="docs/media/icons/display.svg" alt="" width="22" height="22" /> Full-Display Screen Recognition & Phonetic Term Rescue
 
 Never fight phonetic misspellings of project names, products, UI labels, or people's names written on your monitor:
 
@@ -49,29 +114,31 @@ Never fight phonetic misspellings of project names, products, UI labels, or peop
 - **Pre-OCR privacy masking**: Before OCR runs on Windows, any visible window matching your privacy denylist (1Password, Bitwarden, KeePass, LastPass, Dashlane, Enpass, Proton Pass, Incognito/InPrivate browser windows, UAC prompts, etc.) is painted out with a solid black rectangle so private credentials are never read or sent to any LLM. Password fields (`IsPassword` / `AXSecureTextField` / `ATSPI_ROLE_PASSWORD_TEXT`) are always skipped.
 - **Post-ASR phonetic & fuzzy matching**: After transcription completes, Mandy matches spoken words and bigrams against every visible term on your display using phonetic skeletons, Soundex, Jaro-Winkler, and Levenshtein similarity—surfacing likely on-screen matches (such as `"tripod"` → `Tripo3D`, `"kaylith"` → `Kaelith`) directly to Stage 2 so the exact spelling on screen wins.
 
-### Smart Formatting, Digits & Multipliers, Personal Dictionary
+### <img src="docs/media/icons/digits.svg" alt="" width="22" height="22" /> Smart Formatting, Digits & Multipliers, Personal Dictionary
 
 - **Crisp numbers and multipliers**: Automatically formats lists and quantities as digits (_"one, two, or three"_ → **`1, 2, or 3`**, _"five minutes"_ → **`5 minutes`**, _"fifty percent"_ → **`50%`**) and multipliers cleanly (_"one hundred times faster"_ → **`100x faster`**), backed by a deterministic post-LLM normalizer that leaves natural English idioms (_"one of the best"_, _"once"_, _"someone"_) untouched.
 - **Personal Dictionary**: Add preferred spellings or explicit spoken-to-written rules (e.g., `"cube ctl"` → `"kubectl"`). Entries are injected into the Stage-2 prompt, passed to ASR backends that support biasing, and enforced deterministically after LLM output.
 - **Keep transcripts on clipboard (`Ctrl+V`)**: By default, Mandy restores your previous clipboard after pasting. Switch **Settings > Advanced > Clipboard Handling** to **Copy to Clipboard** to keep the cleaned final text on your clipboard so `Ctrl+V` works anywhere—even if no text field was focused while you spoke.
 
-### Per-App Tone Profiles & Selected-Text Edit Mode
+### <img src="docs/media/icons/edit.svg" alt="" width="22" height="22" /> Per-App Tone Profiles & Selected-Text Edit Mode
 
 Configure these options under **Settings > Post Process > Context & Smart Editing**:
 
 - **Automatic tone & formatting profiles**: Adapts style to the app you are typing into—**Casual** in chat apps (`Slack`, `Discord`, `WhatsApp`, `Teams`), **Formal** in email and documents (`Gmail`, `Outlook`, `Notion`, `Word`), and **Technical** in code editors and terminals (`VS Code`, `Cursor`, `T3 Code`, terminals)—plus custom per-app rules matched by executable name, bundle ID, or window title.
 - **Highlight-to-edit Command Mode**: Select existing text anywhere, trigger your shortcut, and speak a transformation (_"make this shorter and more casual"_, _"fix grammar"_, _"turn this into bullet points"_). Mandy reads the selection silently via OS accessibility APIs without touching your clipboard and pastes the rewritten result in place. An optional clipboard fallback for legacy apps is available and strictly blocked inside terminal emulators so `Ctrl+C` never interrupts a running shell process.
 
-### Clickable Recording Overlay Controls
+### <img src="docs/media/icons/overlay.svg" alt="" width="22" height="22" /> Clickable Recording Overlay Controls
 
 - **Finish or cancel with your mouse**: During recording, click the **left teal indicator dot** (which morphs into a stop square on hover) in the floating pill to finish and transcribe immediately—just like releasing or re-tapping your shortcut—without stealing focus from your active app, or click `×` on the right to cancel.
 
-### Online Providers & Bi-Directional Failover
+### <img src="docs/media/icons/cloud.svg" alt="" width="22" height="22" /> Online Providers & Bi-Directional Failover
 
 Prefer zero local LLM VRAM usage or larger 70B–120B cloud models? Select **OpenAI**, **Anthropic**, **OpenRouter**, **Groq**, **Cerebras**, **Z.AI**, **AWS Bedrock (Mantle)**, **Apple Intelligence**, or any **Custom** OpenAI-compatible endpoint in **Settings > Post Process**:
 
 - **Cloud-to-local offline failover**: If your active cloud provider is offline or rate-limited, Mandy automatically falls back to your local `llama-server` (when installed) so dictation keeps working seamlessly.
 - **Local-to-cloud fallback**: Optionally configure a cloud fallback when running in local mode if your local server is stopped or times out.
+
+---
 
 ## Quick Start
 
@@ -100,6 +167,8 @@ For platform-specific prerequisites and build instructions, see [BUILD.md](BUILD
 bun install
 bun run tauri dev
 ```
+
+---
 
 ## Core Dictation Engine (from Handy)
 
@@ -140,6 +209,8 @@ handy --help                    # Show all available flags
 
 On macOS and Linux, you can run a custom script before Mandy pastes text by placing an executable at `hooks/transcription` inside Mandy's data directory (`~/Library/Application Support/com.axyl.mandy/` on macOS, `~/.local/share/com.axyl.mandy/` on Linux). Mandy passes the final post-processed text via stdin and pastes stdout (with a 30-second timeout; empty output cancels pasting).
 
+---
+
 ## Known Issues & Troubleshooting
 
 ### Administrator Apps (Windows)
@@ -165,6 +236,8 @@ $env:HANDY_KEEP_VULKAN_IMPLICIT_LAYERS = "1"
 - **Runtime dependency**: Ensure `libgtk-layer-shell0` (Ubuntu/Debian) or `gtk-layer-shell` (Fedora/Arch) is installed. Set `HANDY_NO_GTK_LAYER_SHELL=1` if the overlay causes issues under your Wayland compositor, or set **Overlay Position: None** in **Settings > Advanced**.
 - **Wayland shortcuts**: Bind global shortcuts in GNOME, KDE, Sway, or Hyprland to `handy --toggle-transcription`, `handy --toggle-post-process`, or `pkill -USR2 -n handy`.
 
+---
+
 ## Verify Release Signatures
 
 Release artifacts can be verified against the public key in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) under `plugins.updater.pubkey` using `minisign`:
@@ -186,11 +259,15 @@ PY
 minisign -Vm "$ARTIFACT" -p mandy.pub -x "$ARTIFACT.minisig"
 ```
 
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
 
 Mandy is built on top of [Handy](https://github.com/cjpais/Handy) (MIT) by [@cjpais](https://github.com/cjpais) and contributors, using its own name, icons, deep ocean-teal theme, and bundle identifier (`com.axyl.mandy`).
+
+---
 
 ## Acknowledgments
 
