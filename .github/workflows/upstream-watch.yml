@@ -1,0 +1,102 @@
+name: "Upstream Watch (cjpais/Handy)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Check once a week on Mondays at 09:00 UTC.
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Mandy (full history for merge-base check)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream cjpais/Handy and compare
+        id: compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/cjpais/Handy.git
+          git fetch --quiet upstream main --tags
+
+          AHEAD_COUNT=$(git rev-list --count HEAD..upstream/main)
+          UPSTREAM_SHA=$(git rev-parse --short upstream/main)
+          UPSTREAM_TAG=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "none")
+          echo "ahead_count=$AHEAD_COUNT" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$AHEAD_COUNT" -gt 0 ]; then
+            {
+              echo "commits<<EOF"
+              git log --oneline -n 25 --format='- [`%h`](https://github.com/cjpais/Handy/commit/%H) %s (%as)' HEAD..upstream/main
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "commits=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update Upstream Sync tracking issue
+        if: steps.compare.outputs.ahead_count != '0'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const ahead = Number('${{ steps.compare.outputs.ahead_count }}');
+            const sha = '${{ steps.compare.outputs.upstream_sha }}';
+            const tag = '${{ steps.compare.outputs.upstream_tag }}';
+            const commits = process.env.UPSTREAM_COMMITS || '';
+            const title = '[Upstream Sync] New changes available in cjpais/Handy';
+            const body = [
+              `Upstream [\`cjpais/Handy\`](https://github.com/cjpais/Handy) has **${ahead}** new commit(s) on \`main\` not yet merged into Mandy.`,
+              '',
+              `- **Latest upstream commit:** \`${sha}\``,
+              `- **Latest upstream tag:** \`${tag}\``,
+              '',
+              '### Recent Upstream Commits (up to 25)',
+              commits,
+              '',
+              '### How to Sync Manually (On-Demand)',
+              '```bash',
+              'git fetch upstream',
+              'git checkout -b sync/upstream-handy',
+              'git merge upstream/main',
+              '```',
+              '',
+              '_This tracking issue is updated automatically each week by `upstream-watch.yml` and never auto-merges._',
+            ].join('\n');
+
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const existing = issues.data.find((i) => i.title === title && !i.pull_request);
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+              console.log(`Updated existing tracking issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+              console.log(`Created tracking issue #${created.data.number}`);
+            }
+        env:
+          UPSTREAM_COMMITS: ${{ steps.compare.outputs.commits }}

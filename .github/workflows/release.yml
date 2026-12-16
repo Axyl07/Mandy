@@ -1,6 +1,18 @@
 name: "Release"
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      sign_binaries:
+        description: "Sign OS installers with Apple Developer / Azure Trusted Signing certificates"
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: "Publish the release automatically after all platforms succeed"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   create-release:
@@ -31,7 +43,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               tag_name: `v${{ steps.get-version.outputs.version }}`,
-              name: `v${{ steps.get-version.outputs.version }}`,
+              name: `Mandy v${{ steps.get-version.outputs.version }}`,
               draft: true,
               prerelease: false,
               generate_release_notes: true
@@ -73,11 +85,30 @@ jobs:
       platform: ${{ matrix.platform }}
       target: ${{ matrix.target }}
       build-args: ${{ matrix.args }}
-      sign-binaries: true
-      asset-prefix: "handy"
+      sign-binaries: ${{ inputs.sign_binaries }}
+      sign-updater: true
+      asset-prefix: "mandy"
       upload-artifacts: false
       release-id: ${{ needs.create-release.outputs.release-id }}
       # Releases always build from scratch — never restore the Rust cache, so a
       # stale cached native lib can never be linked into a shipped artifact.
       no-cache: true
     secrets: inherit
+
+  publish-release:
+    if: ${{ inputs.publish }}
+    permissions:
+      contents: write
+    needs: [create-release, publish-tauri]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish Release
+        uses: actions/github-script@v9
+        with:
+          script: |
+            await github.rest.repos.updateRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: Number('${{ needs.create-release.outputs.release-id }}'),
+              draft: false
+            })

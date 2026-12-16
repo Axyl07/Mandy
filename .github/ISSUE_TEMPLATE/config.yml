@@ -1,14 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: ✏️ Post-processing / Editing Transcripts
-    url: https://github.com/cjpais/Handy/discussions/168
-    about: Looking to edit, format, or post-process transcripts? Join this discussion
-  - name: ⌨️ Keyboard Shortcuts / Hotkeys
-    url: https://github.com/cjpais/Handy/discussions/211
-    about: Want different keyboard shortcuts or hotkey configurations? Join this discussion
-  - name: 💡 Feature Request or Idea
-    url: https://github.com/cjpais/Handy/discussions
-    about: Please post feature requests and ideas in our Discussions tab
-  - name: 💬 General Discussion
-    url: https://github.com/cjpais/Handy/discussions
-    about: Ask questions and discuss Handy with the community
+  - name: Releases & Downloads
+    url: https://github.com/Axyl07/Mandy/releases
+    about: Download the latest Mandy installers for Windows, macOS, and Linux
+  - name: Documentation & Troubleshooting
+    url: https://github.com/Axyl07/Mandy#known-issues--troubleshooting
+    about: Check setup notes for Windows SmartScreen, macOS Gatekeeper, and Linux Wayland

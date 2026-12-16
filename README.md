@@ -150,6 +150,11 @@ Prefer zero local LLM VRAM usage or larger 70B–120B cloud models? Select **Ope
 4. Open **Settings > Post Process** to install `llama-server` and download a local LLM (e.g., `Gemma 3 4B`), or configure a cloud provider.
 5. Set your keyboard shortcut in **Settings > General** and start dictating.
 
+> **First-launch note (unsigned OS installers):** Mandy release packages are signed with Tauri `minisign` updater keys (verifiable below) so built-in auto-updates are cryptographically verified, but do not yet use paid Apple Developer or Microsoft Authenticode certificates:
+>
+> - **Windows SmartScreen:** Click **More info → Run anyway** on the first install.
+> - **macOS Gatekeeper:** After dragging **Mandy** to Applications, remove the quarantine attribute once in Terminal: `xattr -dr com.apple.quarantine /Applications/Mandy.app`.
+
 Mandy stores its settings, database, local models, and logs separately from upstream Handy under `com.axyl.mandy`:
 
 - **Windows Data**: `C:\Users\{username}\AppData\Roaming\com.axyl.mandy\`
@@ -243,7 +248,7 @@ $env:HANDY_KEEP_VULKAN_IMPLICIT_LAYERS = "1"
 Release artifacts can be verified against the public key in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) under `plugins.updater.pubkey` using `minisign`:
 
 ```bash
-ARTIFACT="Mandy_0.10.3_amd64.AppImage"
+ARTIFACT="Mandy_0.11.0_amd64.AppImage"
 
 python3 - "$ARTIFACT" <<'PY'
 import base64, pathlib, sys
