@@ -208,6 +208,8 @@ pub(crate) struct ProcessedTranscription {
     pub post_process_prompt: Option<String>,
     /// `final_text` is the bare transcript because post-processing failed.
     pub post_process_failed: bool,
+    /// Per-dictation Enter key submission triggered by spoken `"press enter"` / `"hit enter"`.
+    pub submit_enter: bool,
 }
 
 pub(crate) async fn process_transcription_output(
@@ -237,7 +239,18 @@ pub(crate) async fn process_transcription_output_for_session(
     session_id: Option<u64>,
 ) -> ProcessedTranscription {
     let settings = get_settings(app);
-    let mut final_text = fallback_transcription.to_string();
+    let vc =
+        post_process::extract_voice_commands(raw_for_llm, settings.context.voice_commands_enabled);
+    let fallback_vc = post_process::extract_voice_commands(
+        fallback_transcription,
+        settings.context.voice_commands_enabled,
+    );
+    let (fb_protected, fb_tokens) =
+        post_process::protect_voice_snippets(&fallback_vc.text, &settings.voice_snippets);
+    let mut final_text = post_process::restore_voice_command_tokens(
+        &post_process::restore_voice_snippets(&fb_protected, &fb_tokens, &settings.voice_snippets),
+        &fallback_vc.trailing_breaks,
+    );
     let mut post_processed_text: Option<String> = None;
     let mut post_process_prompt: Option<String> = None;
     let mut post_process_failed = false;
@@ -253,7 +266,7 @@ pub(crate) async fn process_transcription_output_for_session(
                 Some(app),
                 &settings,
                 local_llm.as_ref(),
-                raw_for_llm,
+                &vc.text,
                 captured_context,
                 session_id,
             ),
@@ -275,8 +288,12 @@ pub(crate) async fn process_transcription_output_for_session(
             PostProcessOutcome::Skipped => {}
             PostProcessOutcome::Failed => post_process_failed = true,
             PostProcessOutcome::Done(processed_text) => {
-                post_processed_text = Some(processed_text.clone());
-                final_text = processed_text;
+                let with_breaks = post_process::restore_voice_command_tokens(
+                    &processed_text,
+                    &vc.trailing_breaks,
+                );
+                post_processed_text = Some(with_breaks.clone());
+                final_text = with_breaks;
 
                 if let Some(prompt_id) = &settings.post_process_selected_prompt_id {
                     if let Some(prompt) = settings
@@ -296,6 +313,7 @@ pub(crate) async fn process_transcription_output_for_session(
         post_processed_text,
         post_process_prompt,
         post_process_failed,
+        submit_enter: vc.submit_enter,
     }
 }
 
@@ -722,6 +740,7 @@ impl ShortcutAction for TranscribeAction {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let post_process_failed = processed.post_process_failed;
+                                let submit_enter = processed.submit_enter;
                                 let rm_for_paste = Arc::clone(&rm);
                                 // Taken before the paste thread exists, and so
                                 // before the next session can start.
@@ -744,46 +763,49 @@ impl ShortcutAction for TranscribeAction {
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                                        let (outcome, notice) =
-                                            match utils::paste(final_text, ah_clone.clone()) {
-                                                Ok(utils::PasteOutcome::Pasted) => {
-                                                    debug!(
-                                                        "Text pasted successfully in {:?}",
-                                                        paste_time.elapsed()
+                                        let (outcome, notice) = match utils::paste_with_submit(
+                                            final_text,
+                                            ah_clone.clone(),
+                                            submit_enter,
+                                        ) {
+                                            Ok(utils::PasteOutcome::Pasted) => {
+                                                debug!(
+                                                    "Text pasted successfully in {:?}",
+                                                    paste_time.elapsed()
+                                                );
+                                                // Leave a newer session's notice alone.
+                                                if owns_ui() {
+                                                    notices::clear(
+                                                        &ah_clone,
+                                                        NoticeSource::Dictation,
                                                     );
-                                                    // Leave a newer session's notice alone.
-                                                    if owns_ui() {
-                                                        notices::clear(
-                                                            &ah_clone,
-                                                            NoticeSource::Dictation,
-                                                        );
-                                                    }
-                                                    let notice = post_process_failed.then(|| {
-                                                        Notice::new(
-                                                            NoticeCode::PostProcessFailed,
-                                                            NoticeSource::Dictation,
-                                                        )
-                                                    });
-                                                    (TranscriptionOutcome::Typed, notice)
                                                 }
-                                                Ok(utils::PasteOutcome::Blocked) => (
+                                                let notice = post_process_failed.then(|| {
+                                                    Notice::new(
+                                                        NoticeCode::PostProcessFailed,
+                                                        NoticeSource::Dictation,
+                                                    )
+                                                });
+                                                (TranscriptionOutcome::Typed, notice)
+                                            }
+                                            Ok(utils::PasteOutcome::Blocked) => (
+                                                TranscriptionOutcome::Failed,
+                                                Some(Notice::new(
+                                                    NoticeCode::PasteBlockedElevated,
+                                                    NoticeSource::Dictation,
+                                                )),
+                                            ),
+                                            Err(e) => {
+                                                error!("Failed to paste transcription: {}", e);
+                                                (
                                                     TranscriptionOutcome::Failed,
                                                     Some(Notice::new(
-                                                        NoticeCode::PasteBlockedElevated,
+                                                        NoticeCode::PasteFailed,
                                                         NoticeSource::Dictation,
                                                     )),
-                                                ),
-                                                Err(e) => {
-                                                    error!("Failed to paste transcription: {}", e);
-                                                    (
-                                                        TranscriptionOutcome::Failed,
-                                                        Some(Notice::new(
-                                                            NoticeCode::PasteFailed,
-                                                            NoticeSource::Dictation,
-                                                        )),
-                                                    )
-                                                }
-                                            };
+                                                )
+                                            }
+                                        };
                                         match (owns_ui(), notice) {
                                             (true, Some(notice)) => {
                                                 notices::raise(&ah_clone, notice)
@@ -960,6 +982,7 @@ mod tests {
     /// Settings that run unstructured post-processing against `base_url`.
     fn post_process_settings(base_url: &str) -> AppSettings {
         let mut settings = get_default_settings();
+        settings.context.short_utterance_fast_path = false;
         settings.post_process_provider_id = "openai".to_string();
         let provider = settings
             .post_process_providers

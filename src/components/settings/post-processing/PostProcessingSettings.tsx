@@ -25,6 +25,8 @@ import { useSettings } from "../../../hooks/useSettings";
 import { LocalLlmPanel } from "./LocalLlmPanel";
 import { PersonalDictionary } from "./PersonalDictionary";
 import { ContextSettingsPanel } from "./ContextSettingsPanel";
+import { StyleModeBar } from "./StyleModeBar";
+import { VoiceSnippets } from "./VoiceSnippets";
 
 const PostProcessingSettingsApiComponent: React.FC = () => {
   const { t } = useTranslation();
@@ -503,6 +505,7 @@ export const PostProcessingSettings: React.FC = () => {
           descriptionMode="tooltip"
           grouped={true}
         />
+        <StyleModeBar grouped={true} />
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.postProcessing.api.title")}>
@@ -515,6 +518,7 @@ export const PostProcessingSettings: React.FC = () => {
 
       <SettingsGroup title={t("settings.postProcessing.dictionary.title")}>
         <PersonalDictionary />
+        <VoiceSnippets />
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.postProcessing.prompts.title")}>

@@ -366,6 +366,19 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 log::info!("Language switched to {} via tray.", language);
                 tray::rebuild_tray_menu(app);
             }
+            id if id.starts_with("style_select:") => {
+                let raw_mode = id.strip_prefix("style_select:").unwrap();
+                if let Some(mode) = settings::StyleMode::from_str_id(raw_mode) {
+                    if let Err(e) =
+                        commands::local_llm::change_style_mode_setting(app.clone(), mode)
+                    {
+                        log::error!("Failed to switch style mode via tray: {}", e);
+                        return;
+                    }
+                    let _ = app.emit("style-mode-changed", mode.as_str());
+                    log::info!("Style mode switched to {} via tray.", mode.as_str());
+                }
+            }
             _ => {}
         })
         .build(app_handle)
@@ -818,6 +831,7 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::get_model_load_status,
             commands::transcription::get_language_status,
             commands::transcription::unload_model_manually,
+            commands::history::get_dictation_stats,
             commands::history::get_history_entries,
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,
@@ -839,6 +853,9 @@ pub fn run(cli_args: CliArgs) {
             commands::local_llm::update_local_llm_config,
             commands::local_llm::change_post_process_primary_hotkey_setting,
             commands::local_llm::update_dictionary_mappings,
+            commands::local_llm::update_voice_snippets,
+            commands::local_llm::change_style_mode_setting,
+            commands::local_llm::test_paste_delayed,
             commands::local_llm::update_context_config,
             commands::local_llm::inspect_active_context,
             helpers::clamshell::is_laptop,

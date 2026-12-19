@@ -256,12 +256,119 @@ pub fn default_privacy_denylist() -> Vec<String> {
     ]
 }
 
+/// User-configurable spoken snippet (say `trigger` -> expands to full multi-line `text` or URL).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Type)]
+#[serde(default)]
+pub struct VoiceSnippet {
+    pub id: String,
+    /// Spoken trigger phrase (matched case-insensitively, e.g. "my booking link").
+    pub trigger: String,
+    /// Full replacement text or URL preserved verbatim past Stage-2 LLM cleanup.
+    pub text: String,
+}
+
+impl Default for VoiceSnippet {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            trigger: String::new(),
+            text: String::new(),
+        }
+    }
+}
+
+/// Quick writing-style override selectable in 1 click (UI or system tray).
+/// `Auto` delegates to per-app tone profiles (`ContextConfig`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleMode {
+    /// Automatic per-app tone & style profiles (default).
+    #[default]
+    Auto,
+    /// Clean everyday prose with minimal rewriting.
+    Clean,
+    /// Polished email body with short paragraphs.
+    Email,
+    /// Short, casual messaging style for Slack/Discord/texts.
+    Chat,
+    /// Structured instructions tailored for coding/AI assistants.
+    AiPrompt,
+    /// Concise scannable bullet-point notes.
+    Notes,
+    /// Skip LLM cleanup completely (still applies dictionary, snippets, and voice commands).
+    Raw,
+}
+
+impl StyleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StyleMode::Auto => "auto",
+            StyleMode::Clean => "clean",
+            StyleMode::Email => "email",
+            StyleMode::Chat => "chat",
+            StyleMode::AiPrompt => "ai_prompt",
+            StyleMode::Notes => "notes",
+            StyleMode::Raw => "raw",
+        }
+    }
+
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(StyleMode::Auto),
+            "clean" => Some(StyleMode::Clean),
+            "email" => Some(StyleMode::Email),
+            "chat" => Some(StyleMode::Chat),
+            "ai_prompt" => Some(StyleMode::AiPrompt),
+            "notes" => Some(StyleMode::Notes),
+            "raw" => Some(StyleMode::Raw),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleMode::Auto => "Auto (Per-App)",
+            StyleMode::Clean => "Clean",
+            StyleMode::Email => "Email",
+            StyleMode::Chat => "Chat",
+            StyleMode::AiPrompt => "AI Prompt",
+            StyleMode::Notes => "Notes",
+            StyleMode::Raw => "Raw (No AI)",
+        }
+    }
+
+    pub fn prompt_directive(self) -> Option<&'static str> {
+        match self {
+            StyleMode::Auto | StyleMode::Raw => None,
+            StyleMode::Clean => Some(
+                "Clean everyday dictation: remove fillers and false starts, fix punctuation and capitalization, keep the speaker's exact wording.",
+            ),
+            StyleMode::Email => Some(
+                "Email style: polished, friendly, professional email body in short clear paragraphs. Keep every fact and request; do not invent a subject, names, or signature that were not spoken.",
+            ),
+            StyleMode::Chat => Some(
+                "Chat style: brief, natural, casual message for Slack, Discord, or text. No formal greeting or sign-off.",
+            ),
+            StyleMode::AiPrompt => Some(
+                "AI Prompt style: clear, well-structured instructions for a coding or AI assistant. Preserve every requirement, file path, identifier, and technical term exactly; use short paragraphs or numbered steps where helpful without adding unmentioned requirements.",
+            ),
+            StyleMode::Notes => Some(
+                "Notes style: concise, scannable bullet points starting with '- '. Keep every fact, number, name, and action item.",
+            ),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
+fn default_command_wake_word() -> String {
+    "Mandy".to_string()
+}
+
 /// Tier 2 context-aware dictation, per-app style profiles, Command/Edit mode,
-/// and cloud-to-local offline failover settings.
+/// voice commands, wake-phrase generation, fast-path bypass, and failover settings.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Type)]
 #[serde(default)]
 pub struct ContextConfig {
@@ -293,6 +400,20 @@ pub struct ContextConfig {
     /// to local `llama-server` if the cloud request fails or you are offline.
     #[serde(default = "default_true")]
     pub cloud_to_local_fallback: bool,
+    /// Recognize spoken formatting/action commands ("new line", "new paragraph", trailing "press enter").
+    #[serde(default = "default_true")]
+    pub voice_commands_enabled: bool,
+    /// Allow wake-phrase commands ("Hey Mandy, ...") to generate text even when nothing is selected
+    /// (or rewrite selected text when highlighted).
+    #[serde(default = "default_true")]
+    pub wake_command_enabled: bool,
+    /// Wake name used after "Hey / Ok / Okay" for Command Mode (default: "Mandy").
+    #[serde(default = "default_command_wake_word")]
+    pub command_wake_word: String,
+    /// Skip Stage-2 LLM on trivial short utterances (<7 words with no self-correction, list,
+    /// style override, or matched on-screen term) for near-instant <1ms cleanup and lower GPU load.
+    #[serde(default = "default_true")]
+    pub short_utterance_fast_path: bool,
 }
 
 impl Default for ContextConfig {
@@ -306,6 +427,10 @@ impl Default for ContextConfig {
             custom_profiles: Vec::new(),
             privacy_denylist: default_privacy_denylist(),
             cloud_to_local_fallback: true,
+            voice_commands_enabled: true,
+            wake_command_enabled: true,
+            command_wake_word: default_command_wake_word(),
+            short_utterance_fast_path: true,
         }
     }
 }
@@ -688,6 +813,12 @@ pub struct AppSettings {
     /// and optionally passed as canonical terms to ASR backends that support vocabulary biasing.
     #[serde(default)]
     pub dictionary_mappings: Vec<DictionaryMapping>,
+    /// Spoken trigger -> full text/URL expansion snippets preserved verbatim past Stage 2.
+    #[serde(default)]
+    pub voice_snippets: Vec<VoiceSnippet>,
+    /// Quick style mode override (`auto` uses per-app tone profiles).
+    #[serde(default)]
+    pub style_mode: StyleMode,
     #[serde(default)]
     pub model_unload_timeout: ModelUnloadTimeout,
     #[serde(default = "default_word_correction_threshold")]
@@ -1283,6 +1414,8 @@ pub fn get_default_settings() -> AppSettings {
         log_level: default_log_level(),
         custom_words: Vec::new(),
         dictionary_mappings: Vec::new(),
+        voice_snippets: Vec::new(),
+        style_mode: StyleMode::default(),
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
         history_limit: default_history_limit(),

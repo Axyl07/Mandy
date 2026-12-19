@@ -900,8 +900,21 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
 pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    paste_with_submit(text, app_handle, false)
+}
+
+/// Same as [`paste`], with an optional per-dictation `force_submit` override
+/// (triggered by spoken `"press enter"` / `"hit enter"` voice commands).
+pub fn paste_with_submit(
+    text: String,
+    app_handle: AppHandle,
+    force_submit: bool,
+) -> Result<PasteOutcome, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let settings = get_settings(&app_handle);
+    let mut settings = get_settings(&app_handle);
+    if force_submit {
+        settings.auto_submit = true;
+    }
 
     // Windows drops the keystrokes Handy sends to an elevated window and may
     // not say so, so ask before pasting instead of trusting the result. The

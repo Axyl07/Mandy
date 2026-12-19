@@ -14,6 +14,7 @@ import {
   FilePlus,
   FolderOpen,
   RotateCcw,
+  Search,
   Star,
   Trash2,
   X,
@@ -23,9 +24,11 @@ import { notify } from "@/stores/noticeStore";
 import {
   commands,
   events,
+  type DictationStats,
   type HistoryEntry,
   type HistoryUpdatePayload,
 } from "@/bindings";
+import { Input } from "../../ui/Input";
 import { useOsType } from "@/hooks/useOsType";
 import {
   useTranscriptionJobsStore,
@@ -130,11 +133,28 @@ export const HistorySettings: React.FC = () => {
   const jobs = useTranscriptionJobsStore((state) => state.jobs);
   const reads = useFileReadsStore((state) => state.reads);
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
+  const [stats, setStats] = useState<DictationStats | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(true);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const entriesRef = useRef<HistoryEntry[]>([]);
   const loadingRef = useRef(false);
+
+  const loadStats = useCallback(async () => {
+    try {
+      const result = await commands.getDictationStats();
+      if (result.status === "ok") {
+        setStats(result.data);
+      }
+    } catch {
+      // Non-critical: stats strip simply stays hidden if unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStats();
+  }, [loadStats]);
 
   // Keep ref in sync for use in IntersectionObserver callback
   useEffect(() => {
@@ -211,10 +231,12 @@ export const HistorySettings: React.FC = () => {
           payload.entry,
           ...prev.filter((entry) => entry.id !== payload.entry.id),
         ]);
+        void loadStats();
       } else if (payload.action === "updated") {
         setEntries((prev) =>
           prev.map((e) => (e.id === payload.entry.id ? payload.entry : e)),
         );
+        void loadStats();
       }
       // "deleted" and "toggled" are handled by optimistic updates only,
       // so we intentionally ignore them here to avoid double-mutation.
@@ -303,6 +325,17 @@ export const HistorySettings: React.FC = () => {
     }
   };
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const visibleEntries = normalizedQuery
+    ? entries.filter((entry) => {
+        const raw = entry.transcription_text.toLowerCase();
+        const processed = (entry.post_processed_text ?? "").toLowerCase();
+        return (
+          raw.includes(normalizedQuery) || processed.includes(normalizedQuery)
+        );
+      })
+    : entries;
+
   let content: React.ReactNode;
 
   if (loading) {
@@ -311,10 +344,12 @@ export const HistorySettings: React.FC = () => {
         {t("settings.history.loading")}
       </div>
     );
-  } else if (entries.length === 0 && reads.length === 0) {
+  } else if (visibleEntries.length === 0 && reads.length === 0) {
     content = (
       <div className="px-4 py-3 text-center text-ink-2">
-        {t("settings.history.empty")}
+        {normalizedQuery
+          ? t("settings.history.noSearchMatches")
+          : t("settings.history.empty")}
       </div>
     );
   } else {
@@ -325,13 +360,17 @@ export const HistorySettings: React.FC = () => {
             {reads.map((read) => (
               <FileReadRow key={`read-${read.id}`} read={read} />
             ))}
-            {entries.map((entry) => (
+            {visibleEntries.map((entry) => (
               <HistoryEntryComponent
                 key={entry.id}
                 entry={entry}
                 job={jobs[entry.id]}
                 onToggleSaved={() => toggleSaved(entry.id)}
-                onCopyText={() => copyToClipboard(entry.transcription_text)}
+                onCopyText={() =>
+                  copyToClipboard(
+                    entry.post_processed_text ?? entry.transcription_text,
+                  )
+                }
                 getAudioUrl={getAudioUrl}
                 deleteAudio={deleteAudioEntry}
                 retryTranscription={commands.retryHistoryEntryTranscription}
@@ -346,16 +385,87 @@ export const HistorySettings: React.FC = () => {
     );
   }
 
+  const savedLabel =
+    stats && stats.minutes_saved_week >= 60
+      ? t("settings.history.stats.hoursShort", {
+          value: (stats.minutes_saved_week / 60).toFixed(1),
+        })
+      : t("settings.history.stats.minutesShort", {
+          value: stats?.minutes_saved_week ?? 0,
+        });
+
   return (
     <div className="max-w-3xl w-full mx-auto space-y-6">
+      {stats && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-lg border border-line bg-background px-4 py-3">
+              <p className="text-xl font-semibold text-text tabular-nums">
+                {stats.words_this_week.toLocaleString()}
+              </p>
+              <p className="text-xs text-ink-3">
+                {t("settings.history.stats.wordsWeek")}
+              </p>
+            </div>
+            <div className="rounded-lg border border-line bg-background px-4 py-3">
+              <p className="text-xl font-semibold text-text tabular-nums">
+                {stats.avg_wpm > 0 ? stats.avg_wpm.toLocaleString() : "—"}
+              </p>
+              <p className="text-xs text-ink-3">
+                {t("settings.history.stats.avgWpm")}
+              </p>
+            </div>
+            <div className="rounded-lg border border-line bg-background px-4 py-3">
+              <p className="text-xl font-semibold text-text tabular-nums">
+                {savedLabel}
+              </p>
+              <p className="text-xs text-ink-3">
+                {t("settings.history.stats.timeSaved")}
+              </p>
+            </div>
+            <div className="rounded-lg border border-line bg-background px-4 py-3">
+              <p className="text-xl font-semibold text-text tabular-nums">
+                {stats.dictations_all_time.toLocaleString()}
+              </p>
+              <p className="text-xs text-ink-3">
+                {t("settings.history.stats.dictations")}
+              </p>
+            </div>
+          </div>
+          {stats.cloud_requests_last_24h > 0 && (
+            <p className="px-1 text-xs text-ink-3 tabular-nums">
+              {t("settings.history.stats.cloudUsage", {
+                hour: stats.cloud_requests_last_hour,
+                day: stats.cloud_requests_last_24h,
+                words: stats.cloud_words_last_24h.toLocaleString(),
+              })}
+            </p>
+          )}
+        </div>
+      )}
+
       <div className="space-y-2">
-        <div className="px-4 flex items-center justify-between">
+        <div className="px-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-medium text-ink-3 uppercase tracking-wide">
               {t("settings.history.title")}
             </h2>
           </div>
           <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search
+                className="w-3.5 h-3.5 text-ink-3 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.5}
+              />
+              <Input
+                type="text"
+                variant="compact"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("settings.history.searchPlaceholder")}
+                className="pl-8 w-44 sm:w-52"
+              />
+            </div>
             <HeaderButton
               onClick={transcribeFile}
               label={t("settings.history.transcribeFile")}

@@ -72,6 +72,10 @@ struct MenuInputs {
     update_checks_enabled: bool,
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
+    /// Whether Stage-2 post-processing is enabled (controls showing the Style submenu).
+    post_process_enabled: bool,
+    /// Active 1-click writing style override.
+    style_mode: settings::StyleMode,
 }
 
 /// What the language submenu shows: `(code, name)` entries, with codes as
@@ -394,6 +398,8 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
             locale: settings.app_language,
             update_checks_enabled: settings.update_checks_enabled,
             language,
+            post_process_enabled: settings.post_process_enabled,
+            style_mode: settings.style_mode,
         },
     }
 }
@@ -752,8 +758,38 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
             ],
         )?;
         // Right below the model submenu: version, separator, copy, separator, model.
+        let mut insert_idx = 5;
         if let Some(language) = &inputs.language {
-            menu.insert(&language_submenu(app, &strings, language)?, 5)?;
+            menu.insert(&language_submenu(app, &strings, language)?, insert_idx)?;
+            insert_idx += 1;
+        }
+        if inputs.post_process_enabled {
+            let style_menu = Submenu::with_id(
+                app,
+                "style_submenu",
+                format!("Style ({})", inputs.style_mode.label()),
+                true,
+            )?;
+            for mode in [
+                settings::StyleMode::Auto,
+                settings::StyleMode::Clean,
+                settings::StyleMode::Email,
+                settings::StyleMode::Chat,
+                settings::StyleMode::AiPrompt,
+                settings::StyleMode::Notes,
+                settings::StyleMode::Raw,
+            ] {
+                let item = CheckMenuItem::with_id(
+                    app,
+                    format!("style_select:{}", mode.as_str()),
+                    mode.label(),
+                    true,
+                    inputs.style_mode == mode,
+                    None::<&str>,
+                )?;
+                style_menu.append(&item)?;
+            }
+            menu.insert(&style_menu, insert_idx)?;
         }
         menu
     };
@@ -1059,6 +1095,8 @@ mod tests {
             locale: "en".to_string(),
             update_checks_enabled: true,
             language: None,
+            post_process_enabled: false,
+            style_mode: settings::StyleMode::Auto,
         }
     }
 

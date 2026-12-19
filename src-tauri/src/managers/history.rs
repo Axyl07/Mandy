@@ -50,6 +50,21 @@ pub struct PaginatedHistory {
     pub has_more: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+pub struct DictationStats {
+    pub words_today: u32,
+    pub words_this_week: u32,
+    pub words_all_time: u32,
+    pub dictations_today: u32,
+    pub dictations_this_week: u32,
+    pub dictations_all_time: u32,
+    pub avg_wpm: u32,
+    pub minutes_saved_week: u32,
+    pub cloud_requests_last_hour: u32,
+    pub cloud_requests_last_24h: u32,
+    pub cloud_words_last_24h: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 #[serde(tag = "action")]
 pub enum HistoryUpdatePayload {
@@ -609,6 +624,120 @@ impl HistoryManager {
         }
 
         Ok(PaginatedHistory { entries, has_more })
+    }
+
+    /// Compute lightweight productivity stats directly from SQLite history + in-memory
+    /// cloud usage counters (zero background polling or extra storage).
+    pub fn get_dictation_stats(&self) -> Result<DictationStats> {
+        use chrono::{Datelike, TimeZone};
+
+        let conn = self.get_connection()?;
+        let now_local = Local::now();
+        let today_start = Local
+            .with_ymd_and_hms(
+                now_local.year(),
+                now_local.month(),
+                now_local.day(),
+                0,
+                0,
+                0,
+            )
+            .single()
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        let days_since_mon = i64::from(now_local.weekday().num_days_from_monday());
+        let week_start = today_start - days_since_mon * 86_400;
+
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, file_name, transcription_text, post_processed_text, source_name
+             FROM transcription_history",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+
+        let mut words_today = 0u64;
+        let mut words_this_week = 0u64;
+        let mut words_all_time = 0u64;
+        let mut dictations_today = 0u32;
+        let mut dictations_this_week = 0u32;
+        let mut dictations_all_time = 0u32;
+        let mut timed_words = 0u64;
+        let mut timed_secs = 0.0_f64;
+
+        for row in rows {
+            let (ts, file_name, raw_text, pp_text, source_name) = row?;
+            // Skip imported file transcriptions from live dictation metrics.
+            if source_name.is_some() {
+                continue;
+            }
+            let final_text = pp_text.as_deref().unwrap_or(raw_text.as_str());
+            let wc = final_text.split_whitespace().count() as u64;
+            words_all_time = words_all_time.saturating_add(wc);
+            dictations_all_time = dictations_all_time.saturating_add(1);
+
+            if ts >= week_start {
+                words_this_week = words_this_week.saturating_add(wc);
+                dictations_this_week = dictations_this_week.saturating_add(1);
+            }
+            if ts >= today_start {
+                words_today = words_today.saturating_add(wc);
+                dictations_today = dictations_today.saturating_add(1);
+            }
+
+            // Estimate recording duration from 16kHz 16-bit mono WAV size (32,000 B/s)
+            // when the audio file is still retained on disk.
+            if !file_name.is_empty() && wc > 0 {
+                let path = self.recordings_dir.join(&file_name);
+                if let Ok(meta) = fs::metadata(path) {
+                    let bytes = meta.len();
+                    if bytes > 44 {
+                        let secs = (bytes - 44) as f64 / 32_000.0;
+                        if (0.5..=1800.0).contains(&secs) {
+                            timed_words = timed_words
+                                .saturating_add(raw_text.split_whitespace().count() as u64);
+                            timed_secs += secs;
+                        }
+                    }
+                }
+            }
+        }
+
+        let avg_wpm = if timed_secs >= 3.0 {
+            ((timed_words as f64) / (timed_secs / 60.0)).round() as u32
+        } else {
+            0
+        };
+
+        // Time saved this week compared to a 40 WPM typing baseline (assuming ~120 WPM speech
+        // when no WAV duration samples remain).
+        let speech_wpm = if avg_wpm >= 50 { avg_wpm as f64 } else { 120.0 };
+        let typing_mins = words_this_week as f64 / 40.0;
+        let speaking_mins = words_this_week as f64 / speech_wpm;
+        let minutes_saved_week = (typing_mins - speaking_mins).max(0.0).round() as u32;
+
+        let (cloud_req_h, cloud_req_24h, cloud_words_24h) =
+            crate::post_process::get_cloud_usage_counts();
+
+        Ok(DictationStats {
+            words_today: words_today.min(u32::MAX as u64) as u32,
+            words_this_week: words_this_week.min(u32::MAX as u64) as u32,
+            words_all_time: words_all_time.min(u32::MAX as u64) as u32,
+            dictations_today,
+            dictations_this_week,
+            dictations_all_time,
+            avg_wpm,
+            minutes_saved_week,
+            cloud_requests_last_hour: cloud_req_h,
+            cloud_requests_last_24h: cloud_req_24h,
+            cloud_words_last_24h: cloud_words_24h.min(u32::MAX as u64) as u32,
+        })
     }
 
     #[cfg(test)]

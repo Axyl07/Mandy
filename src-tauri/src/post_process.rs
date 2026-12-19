@@ -12,18 +12,78 @@ use crate::context::{self, ContextCapture};
 use crate::llm_client::{self, ChatCompletionOptions};
 use crate::managers::local_llm::LocalLlmManager;
 use crate::settings::{
-    AppSettings, DictionaryMapping, LocalLlmMode, PostProcessProvider,
+    AppSettings, DictionaryMapping, LocalLlmMode, PostProcessProvider, StyleMode, VoiceSnippet,
     APPLE_INTELLIGENCE_PROVIDER_ID, LOCAL_LLM_PROVIDER_ID,
 };
 use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
 const TRANSCRIPTION_FIELD: &str = "transcription";
+
+const WAKE_GENERATE_SYSTEM_PROMPT: &str = "You are a concise writing assistant inside a dictation app.\n\
+Fulfill the spoken instruction and output ONLY the final text to insert at the user's cursor.\n\
+- No preamble, no explanations, no surrounding quotes, and no markdown code fences unless requested.\n\
+- Match the active app style or Style override in <context> when provided.\n\
+- If <selected_text> is provided, transform that selected text according to the instruction and output ONLY the replacement text.\n\
+- Preserve any placeholder tokens like [[NL]], [[NP]], or [[SNIP_0]] verbatim.";
+
+/// Lightweight rolling in-memory tracker for cloud Stage-2 requests (last 24 hours).
+/// Zero disk writes and zero background threads.
+struct CloudUsageEntry {
+    ts_secs: u64,
+    est_words: u64,
+}
+
+static CLOUD_USAGE: Lazy<Mutex<VecDeque<CloudUsageEntry>>> =
+    Lazy::new(|| Mutex::new(VecDeque::new()));
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn record_cloud_usage(output_text: &str) {
+    let now = now_unix_secs();
+    let cutoff = now.saturating_sub(86_400);
+    let est_words = output_text.split_whitespace().count() as u64;
+    let mut guard = CLOUD_USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.front().is_some_and(|e| e.ts_secs < cutoff) {
+        guard.pop_front();
+    }
+    guard.push_back(CloudUsageEntry {
+        ts_secs: now,
+        est_words,
+    });
+}
+
+/// Returns `(requests_last_hour, requests_last_24h, words_last_24h)`.
+pub fn get_cloud_usage_counts() -> (u32, u32, u64) {
+    let now = now_unix_secs();
+    let hour_cutoff = now.saturating_sub(3_600);
+    let day_cutoff = now.saturating_sub(86_400);
+    let mut guard = CLOUD_USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.front().is_some_and(|e| e.ts_secs < day_cutoff) {
+        guard.pop_front();
+    }
+    let mut req_hour = 0u32;
+    let mut req_day = 0u32;
+    let mut words_day = 0u64;
+    for e in guard.iter() {
+        req_day = req_day.saturating_add(1);
+        words_day = words_day.saturating_add(e.est_words);
+        if e.ts_secs >= hour_cutoff {
+            req_hour = req_hour.saturating_add(1);
+        }
+    }
+    (req_hour, req_day, words_day)
+}
 
 /// ASR-agnostic input to Stage-2 post-processing.
 /// Carries optional Tier-2 desktop context (active app, style profile, visible screen
@@ -367,8 +427,292 @@ pub fn normalize_spoken_numbers_and_multipliers(text: &str) -> String {
     out
 }
 
+/// Result of parsing inline spoken formatting/action commands before cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCommandParse {
+    /// Transcript with `"new line"` / `"new paragraph"` protected as `[[NL]]` / `[[NP]]`
+    /// and trailing `"press enter"` stripped.
+    pub text: String,
+    /// True when the speaker ended with `"press enter"` / `"hit enter"`.
+    pub submit_enter: bool,
+    /// Trailing line breaks requested right at the end of the dictation.
+    pub trailing_breaks: String,
+}
+
+/// Extract per-dictation spoken voice commands (`"new line"`, `"next line"`,
+/// `"new paragraph"`, and trailing `"press enter"` / `"hit enter"`).
+pub fn extract_voice_commands(raw: &str, enabled: bool) -> VoiceCommandParse {
+    if !enabled || raw.trim().is_empty() {
+        return VoiceCommandParse {
+            text: raw.to_string(),
+            submit_enter: false,
+            trailing_breaks: String::new(),
+        };
+    }
+
+    static RE_PRESS_ENTER: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)[\s,.;:]*\b(?:press|hit)\s+enter\b[\s.!?]*$").unwrap());
+    static RE_NEW_PARA: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)[\s,.]*\bnew\s+paragraph\b[\s,.]*").unwrap());
+    static RE_NEW_LINE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)[\s,.]*\b(?:new|next)\s+line\b[\s,.]*").unwrap());
+    static RE_TRAIL_TOKENS: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?:\s*\[\[N[PL]\]\]\s*)+$").unwrap());
+
+    let mut submit_enter = false;
+    let stripped = if RE_PRESS_ENTER.is_match(raw) {
+        submit_enter = true;
+        RE_PRESS_ENTER.replace(raw, "").into_owned()
+    } else {
+        raw.to_string()
+    };
+
+    let with_para = RE_NEW_PARA.replace_all(&stripped, " [[NP]] ").into_owned();
+    let with_lines = RE_NEW_LINE.replace_all(&with_para, " [[NL]] ").into_owned();
+
+    let mut trailing_breaks = String::new();
+    let body = if let Some(m) = RE_TRAIL_TOKENS.find(&with_lines) {
+        let tok_slice = m.as_str();
+        for tok in tok_slice.split_whitespace() {
+            if tok == "[[NP]]" {
+                trailing_breaks.push_str("\n\n");
+            } else if tok == "[[NL]]" {
+                trailing_breaks.push('\n');
+            }
+        }
+        with_lines[..m.start()].trim().to_string()
+    } else {
+        with_lines.trim().to_string()
+    };
+
+    VoiceCommandParse {
+        text: body,
+        submit_enter,
+        trailing_breaks,
+    }
+}
+
+/// Restore `[[NL]]` / `[[NP]]` tokens after Stage-2 cleanup (or deterministic fallback)
+/// into real newlines and capitalize the first ASCII letter of each new line.
+pub fn restore_voice_command_tokens(text: &str, trailing_breaks: &str) -> String {
+    static RE_NP: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\[\[NP\]\]\s*").unwrap());
+    static RE_NL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\[\[NL\]\]\s*").unwrap());
+
+    let mut out = RE_NP.replace_all(text, "\n\n").into_owned();
+    out = RE_NL.replace_all(&out, "\n").into_owned();
+
+    // Capitalize the first alphabetic character right after a newline.
+    let mut fixed = String::with_capacity(out.len() + trailing_breaks.len());
+    let mut after_nl = false;
+    for ch in out.trim().chars() {
+        if ch == '\n' {
+            fixed.push(ch);
+            after_nl = true;
+        } else if after_nl && ch.is_ascii_lowercase() {
+            fixed.push(ch.to_ascii_uppercase());
+            after_nl = false;
+        } else {
+            fixed.push(ch);
+            if !ch.is_whitespace() {
+                after_nl = false;
+            }
+        }
+    }
+    fixed.push_str(trailing_breaks);
+    fixed
+}
+
+/// Replace matched spoken snippet triggers with LLM-safe tokens (`[[SNIP_0]]`) before
+/// Stage 2 so URLs, emails, and multi-line templates are preserved verbatim.
+pub fn protect_voice_snippets(
+    text: &str,
+    snippets: &[VoiceSnippet],
+) -> (String, Vec<(String, String)>) {
+    let mut active: Vec<(&str, &str)> = snippets
+        .iter()
+        .filter_map(|s| {
+            let trig = s.trigger.trim();
+            let body = s.text.as_str();
+            if trig.is_empty() || body.trim().is_empty() {
+                None
+            } else {
+                Some((trig, body))
+            }
+        })
+        .collect();
+
+    if active.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+
+    // Longer triggers match first so "my work booking link" wins over "my booking link".
+    active.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut out = text.to_string();
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    for (trigger, body) in active {
+        let escaped = regex::escape(trigger);
+        let starts_word = trigger.chars().next().is_some_and(char::is_alphanumeric);
+        let ends_word = trigger.chars().last().is_some_and(char::is_alphanumeric);
+        let pattern = format!(
+            "(?i){}{}{}[.!]?",
+            if starts_word { r"\b" } else { "" },
+            escaped,
+            if ends_word { r"\b" } else { "" },
+        );
+        if let Ok(re) = Regex::new(&pattern) {
+            if re.is_match(&out) {
+                let token = format!("[[SNIP_{}]]", replacements.len());
+                out = re.replace_all(&out, token.as_str()).into_owned();
+                replacements.push((token, body.to_string()));
+            }
+        }
+    }
+    (out, replacements)
+}
+
+/// Expand `[[SNIP_N]]` tokens back to their exact snippet text (and fall back to direct
+/// trigger replacement in case a model dropped/altered a token).
+pub fn restore_voice_snippets(
+    text: &str,
+    replacements: &[(String, String)],
+    snippets: &[VoiceSnippet],
+) -> String {
+    let mut out = text.to_string();
+    for (token, body) in replacements {
+        out = out.replace(token, body);
+    }
+    if replacements.is_empty() && !snippets.is_empty() {
+        let (protected, matched) = protect_voice_snippets(&out, snippets);
+        if !matched.is_empty() {
+            out = protected;
+            for (token, body) in matched {
+                out = out.replace(&token, &body);
+            }
+        }
+    }
+    out
+}
+
+/// Parse a wake-phrase command (`"Hey Mandy, write a polite follow-up for Tuesday"`).
+/// Returns the spoken instruction after the wake phrase when matched.
+pub fn parse_wake_command(raw: &str, wake_word: &str) -> Option<String> {
+    let wake_clean: String = wake_word
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+        .collect();
+    if wake_clean.is_empty() {
+        return None;
+    }
+    let pattern = format!(
+        r"(?is)^\s*(?:hey|ok|okay)[,]?\s+{}[,.!?:]?\s+(.+)$",
+        regex::escape(&wake_clean)
+    );
+    let re = Regex::new(&pattern).ok()?;
+    let caps = re.captures(raw)?;
+    let instruction = caps.get(1)?.as_str().trim();
+    if instruction.is_empty() {
+        None
+    } else {
+        Some(instruction.to_string())
+    }
+}
+
+/// Instant `<0.1 ms` deterministic cleanup for short trivial utterances (`< 7` words)
+/// with no self-correction, list cue, style override, wake command, selection, or
+/// phonetically matched on-screen term — saving GPU wakeups and LLM latency.
+pub fn try_short_utterance_fast_path(
+    raw_transcript: &str,
+    settings: &AppSettings,
+    request: &PostProcessRequest<'_>,
+) -> Option<String> {
+    if !settings.context.short_utterance_fast_path {
+        return None;
+    }
+    if !matches!(settings.style_mode, StyleMode::Auto | StyleMode::Clean) {
+        return None;
+    }
+    if request.context.is_some_and(|c| c.has_selected_text()) {
+        return None;
+    }
+    if settings.context.wake_command_enabled
+        && parse_wake_command(raw_transcript, &settings.context.command_wake_word).is_some()
+    {
+        return None;
+    }
+
+    let trimmed = raw_transcript.trim();
+    let word_count = trimmed.split_whitespace().count();
+    if word_count == 0 || word_count >= 7 {
+        return None;
+    }
+
+    // Never skip LLM on self-corrections, lists, or spoken voice-command/snippet tokens.
+    static RE_COMPLEX: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(?:actually|i mean|no wait|wait no|scratch that|rather|instead|never mind|nevermind|first|second|third|bullet)\b",
+        )
+        .unwrap()
+    });
+    if RE_COMPLEX.is_match(trimmed) {
+        return None;
+    }
+
+    // Never skip LLM if an on-screen OCR/window term phonetically matches a spoken word!
+    if context::has_matching_screen_terms(trimmed, request.context) {
+        return None;
+    }
+
+    static RE_FILLERS: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\b(?:um+|uh+|erm+|uhm+|you know|like,)\b[,.]?\s*").unwrap());
+    static RE_SPACE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+([,.!?])").unwrap());
+    static RE_MULTI_SPACE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
+
+    let mut out = RE_FILLERS.replace_all(trimmed, "").into_owned();
+    out = apply_dictionary_mappings_fallback(&out, request.dictionary_mappings);
+    out = normalize_spoken_numbers_and_multipliers(&out);
+    out = RE_SPACE_PUNCT.replace_all(&out, "$1").into_owned();
+    out = RE_MULTI_SPACE.replace_all(&out, " ").trim().to_string();
+
+    if out.is_empty() {
+        return None;
+    }
+
+    // Capitalize first ASCII letter when not a code token / URL / snippet placeholder.
+    if !out.starts_with("[[") && !out.starts_with("http") {
+        let mut chars = out.chars();
+        if let Some(first) = chars.next() {
+            if first.is_ascii_lowercase() {
+                out = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+            }
+        }
+    }
+
+    // Add terminal period only if missing terminal punctuation and not ending in a token/URL.
+    if !out.ends_with(['.', '!', '?', ':', ';']) && !out.ends_with("]]") {
+        // Simple question heuristic for short questions ("how are you", "what time is it").
+        let lower = out.to_ascii_lowercase();
+        let is_question = lower.starts_with("who ")
+            || lower.starts_with("what ")
+            || lower.starts_with("where ")
+            || lower.starts_with("when ")
+            || lower.starts_with("why ")
+            || lower.starts_with("how ")
+            || lower.starts_with("can you ")
+            || lower.starts_with("do you ")
+            || lower.starts_with("did you ")
+            || lower.starts_with("is it ")
+            || lower.starts_with("are you ");
+        out.push(if is_question { '?' } else { '.' });
+    }
+
+    Some(out)
+}
+
 /// Execute Stage-2 post-processing with support for the managed/external local
-/// `llama-server` sidecar, cloud providers, and automatic local->cloud failover.
+/// `llama-server` sidecar, cloud providers, automatic failover, spoken snippets,
+/// voice commands, wake-phrase Command Mode, style modes, and short-utterance fast-path.
 pub async fn run_stage2(
     settings: &AppSettings,
     local_llm: Option<&Arc<LocalLlmManager>>,
@@ -388,26 +732,85 @@ async fn run_stage2_with_continuation(
         return PostProcessOutcome::Skipped;
     }
 
+    // Protect spoken snippets before any LLM/fast-path processing so URLs & templates
+    // come through verbatim.
+    let (snippet_safe_input, snippet_tokens) =
+        protect_voice_snippets(request.raw_transcript, &settings.voice_snippets);
+
+    // StyleMode::Raw bypasses LLM completely (instant, 0 GPU/cloud usage) while still
+    // applying dictionary mappings, snippets, and number formatting.
+    if settings.style_mode == StyleMode::Raw {
+        let mapped =
+            apply_dictionary_mappings_fallback(&snippet_safe_input, request.dictionary_mappings);
+        let restored = restore_voice_snippets(&mapped, &snippet_tokens, &settings.voice_snippets);
+        return PostProcessOutcome::Done(restored);
+    }
+
+    let wake_instruction = if settings.context.wake_command_enabled {
+        parse_wake_command(&snippet_safe_input, &settings.context.command_wake_word)
+    } else {
+        None
+    };
+
+    // Short-utterance fast-path (<7 trivial words, no correction/list/on-screen term/style override):
+    // skip LLM round-trip for <1ms latency and lower GPU load.
+    if previous_cleaned_tail.is_none() && wake_instruction.is_none() {
+        let fast_req = PostProcessRequest {
+            raw_transcript: &snippet_safe_input,
+            custom_words: request.custom_words,
+            dictionary_mappings: request.dictionary_mappings,
+            context: request.context,
+        };
+        if let Some(fast_out) =
+            try_short_utterance_fast_path(&snippet_safe_input, settings, &fast_req)
+        {
+            debug!("Stage-2 short-utterance fast path applied (<7 words)");
+            let restored =
+                restore_voice_snippets(&fast_out, &snippet_tokens, &settings.voice_snippets);
+            return PostProcessOutcome::Done(restored);
+        }
+    }
+
     let Some(prompt_template) = resolve_selected_prompt(settings) else {
         debug!("Stage-2 post-processing skipped: no prompt configured");
         return PostProcessOutcome::Failed;
     };
 
-    let system_prompt = build_system_prompt(
-        &prompt_template,
-        request.custom_words,
-        request.dictionary_mappings,
-    );
-    let user_content = context::format_user_message_with_context_and_continuation(
-        request.raw_transcript,
+    let (system_prompt, effective_raw_for_llm) = if let Some(ref instruction) = wake_instruction {
+        let sys = build_system_prompt(
+            WAKE_GENERATE_SYSTEM_PROMPT,
+            request.custom_words,
+            request.dictionary_mappings,
+        );
+        (sys, instruction.as_str())
+    } else {
+        let mut base = prompt_template;
+        if !snippet_tokens.is_empty()
+            || snippet_safe_input.contains("[[NL]]")
+            || snippet_safe_input.contains("[[NP]]")
+        {
+            base.push_str("\n\nKeep placeholder tokens like [[NL]], [[NP]], and [[SNIP_0]] exactly as written.");
+        }
+        let sys = build_system_prompt(&base, request.custom_words, request.dictionary_mappings);
+        (sys, snippet_safe_input.as_str())
+    };
+
+    let user_content = context::format_user_message_with_context_and_style(
+        effective_raw_for_llm,
         request.context,
         previous_cleaned_tail,
+        settings.style_mode,
     );
     let selected_text = request
         .context
         .filter(|c| !c.redacted_for_privacy)
         .and_then(|c| c.selected_text.as_deref());
-    let max_tokens = dynamic_max_tokens(request.raw_transcript, selected_text);
+    let max_tokens = if wake_instruction.is_some() && selected_text.is_none() {
+        // Generative wake command ("Hey Mandy, write a short email...") needs generous room.
+        1024
+    } else {
+        dynamic_max_tokens(effective_raw_for_llm, selected_text)
+    };
 
     let Some(primary_provider) = settings.active_post_process_provider().cloned() else {
         debug!("Stage-2 post-processing failed: no active provider selected");
@@ -505,13 +908,15 @@ async fn run_stage2_with_continuation(
         }
     };
 
-    // Deterministic safety net: ensure explicit spoken -> written dictionary mappings
-    // and unambiguous numeric/multiplier forms always land cleanly even if a small local model slips.
+    // Deterministic safety net: ensure explicit spoken -> written dictionary mappings,
+    // protected snippets, and unambiguous numeric/multiplier forms always land cleanly.
     match outcome {
         PostProcessOutcome::Done(text) => {
             let mapped = apply_dictionary_mappings_fallback(&text, request.dictionary_mappings);
             let normalized = normalize_spoken_numbers_and_multipliers(&mapped);
-            PostProcessOutcome::Done(normalized)
+            let restored =
+                restore_voice_snippets(&normalized, &snippet_tokens, &settings.voice_snippets);
+            PostProcessOutcome::Done(restored)
         }
         other => other,
     }
@@ -626,8 +1031,12 @@ impl SpeculativeCleaner {
                 .as_ref()
                 .and_then(|store| store.peek_session(session_id));
 
-            // Never speculatively clean in Command/Edit Mode (selected text requires the full instruction).
-            let skip_for_command_mode = ctx.as_ref().is_some_and(|c| c.has_selected_text());
+            // Never speculatively clean in Command/Edit Mode, Raw mode, or wake-phrase commands.
+            let skip_for_command_mode = settings.style_mode == StyleMode::Raw
+                || ctx.as_ref().is_some_and(|c| c.has_selected_text())
+                || (settings.context.wake_command_enabled
+                    && parse_wake_command(&new_raw_prefix, &settings.context.command_wake_word)
+                        .is_some());
 
             let outcome = if should_run && !skip_for_command_mode {
                 let local_llm = app_clone
@@ -745,7 +1154,11 @@ impl SpeculativeCleaner {
             }
         };
 
-        let in_command_mode = request.context.is_some_and(|c| c.has_selected_text());
+        let in_command_mode = settings.style_mode == StyleMode::Raw
+            || request.context.is_some_and(|c| c.has_selected_text())
+            || (settings.context.wake_command_enabled
+                && parse_wake_command(request.raw_transcript, &settings.context.command_wake_word)
+                    .is_some());
         if !in_command_mode && !cleaned_raw_prefix.is_empty() && !cleaned_output.is_empty() {
             if let Some(tail_raw) =
                 match_cleaned_prefix(request.raw_transcript, &cleaned_raw_prefix)
@@ -1152,6 +1565,7 @@ async fn run_remote_provider(
                 if is_blank_transcription(&extracted) {
                     return PostProcessOutcome::Failed;
                 }
+                record_cloud_usage(&extracted);
                 return PostProcessOutcome::Done(extracted);
             }
             Ok(None) => return PostProcessOutcome::Failed,
@@ -1181,6 +1595,7 @@ async fn run_remote_provider(
             if is_blank_transcription(&cleaned) {
                 PostProcessOutcome::Failed
             } else {
+                record_cloud_usage(&cleaned);
                 PostProcessOutcome::Done(cleaned)
             }
         }
@@ -1328,6 +1743,7 @@ mod tests {
 
         let mut settings = get_default_settings();
         settings.post_process_provider_id = LOCAL_LLM_PROVIDER_ID.to_string();
+        settings.context.short_utterance_fast_path = false;
         settings.local_llm.mode = LocalLlmMode::External;
         // Dead loopback port triggers local failure.
         settings.local_llm.external_base_url = "http://127.0.0.1:1".to_string();
@@ -1445,5 +1861,100 @@ mod tests {
         assert!(contains_retroactive_correction(
             "Wait no scratch that completely"
         ));
+    }
+
+    #[test]
+    fn voice_commands_and_snippets_preserve_newlines_enter_and_urls() {
+        let parsed = extract_voice_commands(
+            "Sounds good new line thanks new paragraph see you Monday press enter",
+            true,
+        );
+        assert!(parsed.submit_enter);
+        assert_eq!(
+            parsed.text,
+            "Sounds good [[NL]] thanks [[NP]] see you Monday"
+        );
+        let restored = restore_voice_command_tokens(&parsed.text, &parsed.trailing_breaks);
+        assert_eq!(restored, "Sounds good\nThanks\n\nSee you Monday");
+
+        let snippets = vec![VoiceSnippet {
+            id: "1".into(),
+            trigger: "my booking link".into(),
+            text: "https://cal.com/aryan/30min".into(),
+        }];
+        let (protected, tokens) =
+            protect_voice_snippets("Sure, use my booking link anytime.", &snippets);
+        assert!(protected.contains("[[SNIP_0]]"));
+        let expanded = restore_voice_snippets(&protected, &tokens, &snippets);
+        assert_eq!(expanded, "Sure, use https://cal.com/aryan/30min anytime.");
+    }
+
+    #[test]
+    fn wake_command_and_short_utterance_fast_path_behave_safely() {
+        assert_eq!(
+            parse_wake_command(
+                "Hey Mandy, write a short polite decline for Friday",
+                "Mandy"
+            ),
+            Some("write a short polite decline for Friday".to_string())
+        );
+        assert_eq!(
+            parse_wake_command("Okay Mandy write three bullets", "Mandy"),
+            Some("write three bullets".to_string())
+        );
+        assert_eq!(
+            parse_wake_command("Send this to Mandy tomorrow", "Mandy"),
+            None
+        );
+
+        // Short trivial phrase uses fast path (no HTTP call even with dead port)
+        let mut settings = get_default_settings();
+        settings.post_process_provider_id = LOCAL_LLM_PROVIDER_ID.to_string();
+        settings.local_llm.mode = LocalLlmMode::External;
+        settings.local_llm.external_base_url = "http://127.0.0.1:1".to_string();
+        settings.local_llm.external_model = "gemma".to_string();
+        let req = PostProcessRequest {
+            raw_transcript: "um sounds good to me",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: None,
+        };
+        let out = tauri::async_runtime::block_on(run_stage2(&settings, None, &req));
+        assert_eq!(
+            out,
+            PostProcessOutcome::Done("Sounds good to me.".to_string())
+        );
+
+        // Short phrase with on-screen phonetic match MUST NOT skip LLM
+        let ctx = ContextCapture {
+            window_title: "Tripo3D Studio".into(),
+            ..Default::default()
+        };
+        let req_ocr = PostProcessRequest {
+            raw_transcript: "open tripod now",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: Some(&ctx),
+        };
+        assert!(try_short_utterance_fast_path("open tripod now", &settings, &req_ocr).is_none());
+
+        // StyleMode::Raw bypasses LLM and expands snippets directly
+        settings.style_mode = StyleMode::Raw;
+        settings.voice_snippets = vec![VoiceSnippet {
+            id: "s1".into(),
+            trigger: "my repo".into(),
+            text: "https://github.com/Axyl07/Mandy".into(),
+        }];
+        let req_raw = PostProcessRequest {
+            raw_transcript: "check my repo",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: None,
+        };
+        let raw_out = tauri::async_runtime::block_on(run_stage2(&settings, None, &req_raw));
+        assert_eq!(
+            raw_out,
+            PostProcessOutcome::Done("check https://github.com/Axyl07/Mandy".to_string())
+        );
     }
 }

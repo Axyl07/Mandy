@@ -2,7 +2,7 @@ use crate::context::{inspect_current_context, ContextCapture};
 use crate::managers::local_llm::{LocalLlmManager, LocalLlmModelInfo, LocalLlmStatus};
 use crate::settings::{
     get_settings, write_settings, ContextConfig, DictionaryMapping, LocalLlmConfig,
-    LocalLlmRuntimeBackend, LOCAL_LLM_PROVIDER_ID,
+    LocalLlmRuntimeBackend, StyleMode, VoiceSnippet, LOCAL_LLM_PROVIDER_ID,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -192,9 +192,60 @@ pub fn update_context_config(app: AppHandle, config: ContextConfig) -> Result<()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    cleaned.command_wake_word = cleaned.command_wake_word.trim().to_string();
+    if cleaned.command_wake_word.is_empty() {
+        cleaned.command_wake_word = "Mandy".to_string();
+    }
     settings.context = cleaned;
     write_settings(&app, settings);
     Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn update_voice_snippets(app: AppHandle, snippets: Vec<VoiceSnippet>) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.voice_snippets = snippets
+        .into_iter()
+        .filter_map(|mut s| {
+            s.trigger = s.trigger.trim().to_string();
+            s.text = s.text.trim_end().to_string();
+            if s.trigger.is_empty() || s.text.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .collect();
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_style_mode_setting(app: AppHandle, mode: StyleMode) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.style_mode = mode;
+    write_settings(&app, settings);
+    crate::tray::update_tray_menu(&app);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn test_paste_delayed(app: AppHandle, delay_secs: Option<u32>) -> Result<String, String> {
+    let secs = delay_secs.unwrap_or(3).clamp(1, 5);
+    tokio::time::sleep(std::time::Duration::from_secs(u64::from(secs))).await;
+    let app_clone = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        crate::utils::paste("Hello from Mandy".to_string(), app_clone)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(match outcome {
+        crate::utils::PasteOutcome::Pasted => "pasted".to_string(),
+        crate::utils::PasteOutcome::Blocked => "blocked".to_string(),
+    })
 }
 
 #[tauri::command]

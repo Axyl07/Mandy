@@ -956,6 +956,14 @@ async unloadModelManually() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getDictationStats() : Promise<Result<DictationStats, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_dictation_stats") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getHistoryEntries(cursor: number | null, limit: number | null) : Promise<Result<PaginatedHistory, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_history_entries", { cursor, limit }) };
@@ -1127,6 +1135,30 @@ async updateDictionaryMappings(mappings: DictionaryMapping[]) : Promise<Result<n
     else return { status: "error", error: e  as any };
 }
 },
+async updateVoiceSnippets(snippets: VoiceSnippet[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_voice_snippets", { snippets }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeStyleModeSetting(mode: StyleMode) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_style_mode_setting", { mode }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async testPasteDelayed(delaySecs: number | null) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("test_paste_delayed", { delaySecs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async updateContextConfig(config: ContextConfig) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_context_config", { config }) };
@@ -1251,7 +1283,7 @@ selected_channel?: number | null; clamshell_microphone?: string | null; selected
  * Every language the person dictates in (codes, e.g. ["en", "zh"]),
  * picked during onboarding. Empty until then.
  */
-spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; dictionary_mappings?: DictionaryMapping[]; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_primary_hotkey?: boolean; local_llm?: LocalLlmConfig; context?: ContextConfig; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
+spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; dictionary_mappings?: DictionaryMapping[]; voice_snippets?: VoiceSnippet[]; style_mode?: StyleMode; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_primary_hotkey?: boolean; local_llm?: LocalLlmConfig; context?: ContextConfig; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
 /**
  * Experimental, macOS only: move a Bluetooth headset (AirPods) to this
  * Mac while recording, so its microphone does not return silence while
@@ -1298,6 +1330,9 @@ language_detection_window_secs?: number;
 overlay_style?: OverlayStyle }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type DictionaryMapping = { id: string; spoken?: string; written: string }
+export type VoiceSnippet = { id: string; trigger: string; text: string }
+export type StyleMode = "auto" | "clean" | "email" | "chat" | "ai_prompt" | "notes" | "raw"
+export type DictationStats = { words_today: number; words_this_week: number; words_all_time: number; dictations_today: number; dictations_this_week: number; dictations_all_time: number; avg_wpm: number; minutes_saved_week: number; cloud_requests_last_hour: number; cloud_requests_last_24h: number; cloud_words_last_24h: number }
 export type LocalLlmMode = "managed" | "external"
 export type LocalLlmRuntimeBackend = "auto" | "cuda" | "vulkan" | "cpu"
 export type LocalLlmConfig = { mode?: LocalLlmMode; selected_model_id?: string; custom_model_path?: string | null; server_binary_path?: string | null; runtime_backend?: LocalLlmRuntimeBackend; external_base_url?: string; external_model?: string; port?: number; ctx_size?: number; gpu_layers?: number; unload_timeout?: ModelUnloadTimeout; request_timeout_secs?: number; fallback_provider_id?: string | null; low_vram_kv_cache?: boolean }
@@ -1309,7 +1344,7 @@ export type LocalLlmDownloadProgressEvent = { kind: string; id: string; download
 export type AppCategory = "default" | "chat" | "email" | "docs" | "code" | "browser"
 export type ToneStyle = "balanced" | "casual" | "formal" | "technical"
 export type AppStyleProfile = { id: string; name: string; app_match: string; tone: ToneStyle; custom_instructions: string; enabled: boolean }
-export type ContextConfig = { active_window_enabled?: boolean; screen_context_enabled?: boolean; command_mode_enabled?: boolean; clipboard_selection_fallback?: boolean; app_profiles_enabled?: boolean; custom_profiles?: AppStyleProfile[]; privacy_denylist?: string[]; cloud_to_local_fallback?: boolean }
+export type ContextConfig = { active_window_enabled?: boolean; screen_context_enabled?: boolean; command_mode_enabled?: boolean; clipboard_selection_fallback?: boolean; app_profiles_enabled?: boolean; custom_profiles?: AppStyleProfile[]; privacy_denylist?: string[]; cloud_to_local_fallback?: boolean; voice_commands_enabled?: boolean; wake_command_enabled?: boolean; command_wake_word?: string; short_utterance_fast_path?: boolean }
 export type ContextCapture = { app_name: string; window_title: string; category: AppCategory; resolved_tone: ToneStyle; resolved_profile_name: string | null; resolved_custom_instructions: string | null; screen_context: string | null; selected_text: string | null; redacted_for_privacy: boolean; is_terminal: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AutoUnavailableReason = 

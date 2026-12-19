@@ -13,7 +13,7 @@
 //!   `ATSPI_ROLE_PASSWORD_TEXT`), privacy-denylisted apps (password managers,
 //!   incognito/InPrivate windows), and terminals (never sent synthetic Ctrl+C / Cmd+C).
 
-use crate::settings::{AppCategory, ContextConfig, ToneStyle};
+use crate::settings::{AppCategory, ContextConfig, StyleMode, ToneStyle};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
@@ -612,6 +612,36 @@ pub fn format_user_message_with_context(
     format_user_message_with_context_and_continuation(raw_transcript, context, None)
 }
 
+/// Returns true if any visible on-screen term phonetically/fuzzily matches
+/// words in `raw_transcript` — used by the short-utterance fast-path so we never
+/// skip Stage-2 LLM when an on-screen proper noun (e.g. "Tripo3D") should be rescued.
+pub fn has_matching_screen_terms(raw_transcript: &str, context: Option<&ContextCapture>) -> bool {
+    let Some(ctx) = context else {
+        return false;
+    };
+    if ctx.redacted_for_privacy {
+        return false;
+    }
+    let mut corpus_parts: Vec<&str> = Vec::new();
+    if !ctx.window_title.trim().is_empty() {
+        corpus_parts.push(ctx.window_title.trim());
+    }
+    if let Some(ref s) = ctx.screen_context {
+        if !s.trim().is_empty() {
+            corpus_parts.push(s.trim());
+        }
+    }
+    if let Some(ref full) = ctx.full_screen_text {
+        if !full.trim().is_empty() {
+            corpus_parts.push(full.trim());
+        }
+    }
+    if corpus_parts.is_empty() {
+        return false;
+    }
+    !match_screen_terms_for_transcript(raw_transcript, &corpus_parts.join("\n")).is_empty()
+}
+
 /// Same as [`format_user_message_with_context`], with an optional read-only
 /// `previous_cleaned_tail` hint for incremental chunk/tail cleanup so capitalization,
 /// punctuation, and sentence continuity flow smoothly without repeating earlier text.
@@ -620,9 +650,30 @@ pub fn format_user_message_with_context_and_continuation(
     context: Option<&ContextCapture>,
     previous_cleaned_tail: Option<&str>,
 ) -> String {
+    format_user_message_with_context_and_style(
+        raw_transcript,
+        context,
+        previous_cleaned_tail,
+        StyleMode::Auto,
+    )
+}
+
+/// Same as [`format_user_message_with_context_and_continuation`], with an optional
+/// 1-click [`StyleMode`] override injected into `<context>` so the static `system`
+/// prompt stays KV-cached.
+pub fn format_user_message_with_context_and_style(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+    previous_cleaned_tail: Option<&str>,
+    style_mode: StyleMode,
+) -> String {
     let mut out = String::new();
     let mut lines: Vec<String> = Vec::new();
     let mut selected_block: Option<String> = None;
+
+    if let Some(directive) = style_mode.prompt_directive() {
+        lines.push(format!("Style override: {}", directive));
+    }
 
     if let Some(ctx) = context {
         if !ctx.redacted_for_privacy {
@@ -635,7 +686,9 @@ pub fn format_user_message_with_context_and_continuation(
                     truncate_chars(&ctx.window_title, MAX_WINDOW_TITLE_CHARS)
                 ));
             }
-            if ctx.resolved_tone != ToneStyle::Balanced || ctx.resolved_profile_name.is_some() {
+            if style_mode == StyleMode::Auto
+                && (ctx.resolved_tone != ToneStyle::Balanced || ctx.resolved_profile_name.is_some())
+            {
                 let style_line = if let Some(name) = &ctx.resolved_profile_name {
                     format!("Style ({}): {}", name, tone_instruction(ctx.resolved_tone))
                 } else {

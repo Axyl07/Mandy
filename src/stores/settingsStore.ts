@@ -8,6 +8,8 @@ import type {
   DictionaryMapping,
   LocalLlmConfig,
   PostProcessApiFormat,
+  StyleMode,
+  VoiceSnippet,
   ChineseScript,
   TranscribeAcceleratorSetting,
   ShortcutActivation,
@@ -173,6 +175,9 @@ const settingUpdaters: {
     commands.changePostProcessPrimaryHotkeySetting(value as boolean),
   local_llm: (value) => commands.updateLocalLlmConfig(value as LocalLlmConfig),
   context: (value) => commands.updateContextConfig(value as ContextConfig),
+  voice_snippets: (value) =>
+    commands.updateVoiceSnippets(value as VoiceSnippet[]),
+  style_mode: (value) => commands.changeStyleModeSetting(value as StyleMode),
   post_process_selected_prompt_id: (value) =>
     commands.setPostProcessSelectedPrompt(value as string),
   mute_while_recording: (value) =>
@@ -712,6 +717,9 @@ export const useSettingsStore = create<SettingsStore>()(
       // Re-fetch settings when the backend changes them (e.g. language
       // reset during model switch). The backend is the source of truth.
       listen("model-state-changed", () => {
+        get().refreshSettings();
+      });
+      listen("style-mode-changed", () => {
         get().refreshSettings();
       });
       listen<{ setting?: string }>("settings-changed", (event) => {

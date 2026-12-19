@@ -389,6 +389,48 @@
           "push_to_talk": "Ghi âm trong lúc bạn giữ phím tắt",
           "toggle": "Nhấn phím tắt để bắt đầu ghi âm, nhấn lại để dừng"
         }
+      },
+      "quickGuide": {
+        "title": "Quick guide & diagnostics",
+        "cheatSheetTitle": "Built-in dictation features",
+        "cheatSheetDescription": "Core workflows available anywhere on your desktop",
+        "items": {
+          "holdOrTap": {
+            "title": "Hold or tap hands-free",
+            "detail": "Hold your shortcut for quick notes, or tap once to lock recording and tap again to finish"
+          },
+          "voiceCommands": {
+            "title": "Spoken line breaks & submit",
+            "detail": "Say \"new line\", \"new paragraph\", or end with \"press enter\" to submit only that message"
+          },
+          "wakeCommand": {
+            "title": "Wake-phrase commands",
+            "detail": "Say \"Hey {{wakeWord}}, ...\" to generate new text at your cursor or rewrite selected text"
+          },
+          "editSelection": {
+            "title": "Select & edit in place",
+            "detail": "Highlight text, trigger your shortcut, and speak an instruction like \"make this shorter\""
+          },
+          "snippets": {
+            "title": "Spoken snippets",
+            "detail": "Map short triggers like \"my booking link\" to full URLs or templates under Post Process"
+          },
+          "overlayFinish": {
+            "title": "Mouse finish control",
+            "detail": "Click the teal dot on the floating pill to finish and transcribe without stealing window focus"
+          }
+        },
+        "testPaste": {
+          "title": "Test paste in 3s",
+          "description": "Click the button, then focus another text box within 3 seconds to verify pasting",
+          "button": "Test paste in 3s",
+          "counting": "Focus a text box ({{seconds}}s)",
+          "status": {
+            "pasted": "Pasted cleanly",
+            "blocked": "Blocked by elevated window",
+            "error": "Paste failed"
+          }
+        }
       }
     },
     "models": {
@@ -827,7 +869,46 @@
           "placeholder": "Add app or window keyword (e.g. banking)",
           "add": "Add",
           "removeAria": "Remove {{entry}} from privacy denylist"
+        },
+        "voiceCommands": {
+          "title": "Spoken voice commands",
+          "description": "Convert spoken \"new line\" and \"new paragraph\" into line breaks, and send Enter when ending with \"press enter\""
+        },
+        "wakeCommand": {
+          "title": "Wake-phrase Command Mode",
+          "description": "Start with \"Hey Mandy, ...\" to generate text even when nothing is selected, or rewrite highlighted text"
+        },
+        "wakeWord": {
+          "title": "Wake word",
+          "description": "Name spoken after \"Hey\" or \"Okay\" to trigger Command Mode",
+          "placeholder": "Mandy"
+        },
+        "fastPath": {
+          "title": "Short-utterance fast path",
+          "description": "Skip the LLM on trivial phrases under 7 words without corrections or on-screen term matches for instant cleanup and lower GPU load"
         }
+      },
+      "styleMode": {
+        "title": "Style mode",
+        "description": "Use automatic per-app tone profiles or pick a 1-click writing style (also available in the system tray)",
+        "options": {
+          "auto": "Auto",
+          "clean": "Clean",
+          "email": "Email",
+          "chat": "Chat",
+          "ai_prompt": "AI prompt",
+          "notes": "Notes",
+          "raw": "Raw"
+        }
+      },
+      "snippets": {
+        "title": "Spoken snippets",
+        "description": "Say a short trigger phrase to expand into a full URL, address, or multi-line template preserved verbatim",
+        "triggerPlaceholder": "Trigger (e.g. my booking link)",
+        "textPlaceholder": "Expanded text or URL (e.g. https://cal.com/you/30min)",
+        "add": "Add",
+        "remove": "Remove snippet {{trigger}}",
+        "empty": "No snippets yet. Add triggers for links, signatures, or frequent replies."
       }
     },
     "history": {
@@ -856,7 +937,18 @@
       "showMore": "Xem thêm",
       "showLess": "Thu gọn",
       "dropTitle": "Thả để chép lời",
-      "dropDescription": "Nó sẽ xuất hiện trong Lịch sử."
+      "dropDescription": "Nó sẽ xuất hiện trong Lịch sử.",
+      "searchPlaceholder": "Search history",
+      "noSearchMatches": "No matching transcriptions",
+      "stats": {
+        "wordsWeek": "Words this week",
+        "avgWpm": "Avg words / min",
+        "timeSaved": "Saved vs typing",
+        "dictations": "Total dictations",
+        "minutesShort": "{{value}}m",
+        "hoursShort": "{{value}}h",
+        "cloudUsage": "Cloud Stage-2 usage: {{hour}} req/hr · {{day}} req/24h ({{words}} words)"
+      }
     },
     "debug": {
       "title": "Gỡ lỗi",

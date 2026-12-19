@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mandy — Private, offline-first smart dictation</title>
+    <meta
+      name="description"
+      content="Hold a shortcut, speak naturally, and paste clean, context-aware text into any app on Windows, macOS, and Linux. Offline by default."
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: oklch(0.175 0.008 202);
+        --surface: oklch(0.215 0.009 202);
+        --surface-2: oklch(0.255 0.011 202);
+        --border: rgb(255 255 255 / 0.1);
+        --border-strong: rgb(255 255 255 / 0.18);
+        --ink: oklch(0.95 0.005 202);
+        --ink-2: oklch(0.76 0.01 202);
+        --ink-3: oklch(0.58 0.01 202);
+        --accent: oklch(0.6 0.075 192);
+        --accent-btn: oklch(0.48 0.078 198);
+        --accent-btn-hover: oklch(0.53 0.08 196);
+        --accent-soft: rgb(56 137 137 / 0.16);
+        --accent-ring: rgb(56 137 137 / 0.42);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          16px/1.6 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Inter,
+          Roboto,
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: clip;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      kbd {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 6px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-2);
+        color: var(--ink);
+        font:
+          500 12px/1.4 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+      }
+
+      .wrap {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 68px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--ink);
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .brand:hover {
+        text-decoration: none;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+      }
+
+      .nav-links a {
+        color: var(--ink-2);
+        font-size: 14px;
+        font-weight: 500;
+        transition: color 150ms ease;
+      }
+
+      .nav-links a:hover {
+        color: var(--ink);
+        text-decoration: none;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        height: 44px;
+        padding: 0 20px;
+        border-radius: 10px;
+        border: 1px solid transparent;
+        font: 500 15px/1 inherit;
+        cursor: pointer;
+        transition:
+          background-color 150ms ease,
+          border-color 150ms ease,
+          color 150ms ease;
+      }
+
+      .btn:hover {
+        text-decoration: none;
+      }
+
+      .btn-primary {
+        background: var(--accent-btn);
+        color: var(--ink);
+        border-color: var(--accent-ring);
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-btn-hover);
+      }
+
+      .btn-secondary {
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--border-strong);
+      }
+
+      .btn-secondary:hover {
+        background: var(--surface-2);
+      }
+
+      .hero {
+        min-height: calc(100dvh - 68px);
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+        gap: 48px;
+        align-items: center;
+        padding: 56px 0 64px;
+      }
+
+      .hero h1 {
+        margin: 0 0 16px;
+        font-size: clamp(34px, 4.6vw, 52px);
+        line-height: 1.08;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+      }
+
+      .hero-sub {
+        margin: 0 0 28px;
+        color: var(--ink-2);
+        font-size: 17px;
+        max-width: 48ch;
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .hero-meta {
+        margin-top: 16px;
+        font-size: 13px;
+        color: var(--ink-3);
+      }
+
+      /* Product moment card */
+      .preview-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .preview-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 13px;
+        color: var(--ink-3);
+        padding-bottom: 12px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .preview-context {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        color: var(--ink-2);
+      }
+
+      .preview-block {
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        padding: 14px 16px;
+      }
+
+      .preview-label {
+        font-size: 12px;
+        color: var(--ink-3);
+        margin-bottom: 6px;
+      }
+
+      .preview-raw {
+        color: var(--ink-2);
+        font-size: 14px;
+      }
+
+      .preview-clean {
+        color: var(--ink);
+        font-size: 15px;
+        font-weight: 500;
+      }
+
+      .preview-clean .term {
+        color: var(--accent);
+      }
+
+      .pill-stage {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding-top: 4px;
+      }
+
+      .overlay-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 14px;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: 20px;
+        background: oklch(0.155 0.008 202);
+        border: 1px solid var(--border-strong);
+      }
+
+      .pill-dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+
+      .pill-wave {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 18px;
+      }
+
+      .pill-wave span {
+        width: 3px;
+        border-radius: 2px;
+        background: var(--accent);
+      }
+
+      .pill-x {
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: var(--surface-2);
+        color: var(--ink-2);
+        display: grid;
+        place-items: center;
+        font-size: 12px;
+      }
+
+      .latency-meta {
+        font:
+          500 12px/1.4 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+        color: var(--ink-3);
+        font-variant-numeric: tabular-nums;
+      }
+
+      section {
+        padding: 64px 0;
+        border-top: 1px solid var(--border);
+      }
+
+      section h2 {
+        margin: 0 0 8px;
+        font-size: clamp(24px, 3vw, 32px);
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .section-lead {
+        margin: 0 0 28px;
+        color: var(--ink-2);
+        max-width: 60ch;
+      }
+
+      /* Interactive browser demo */
+      .demo-panel {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 24px;
+        display: grid;
+        gap: 16px;
+        max-width: 760px;
+      }
+
+      .demo-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .demo-step {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 14px;
+        color: var(--ink-2);
+      }
+
+      .key-btn {
+        height: 36px;
+        padding: 0 14px;
+        border-radius: 8px;
+        border: 1px dashed var(--border-strong);
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          500 13px/1 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          Consolas,
+          monospace;
+        cursor: pointer;
+        transition:
+          border-color 150ms ease,
+          background-color 150ms ease;
+      }
+
+      .key-btn.waiting,
+      .key-btn.bound {
+        border-style: solid;
+        border-color: var(--accent-ring);
+        background: var(--accent-soft);
+      }
+
+      #tryBox {
+        width: 100%;
+        min-height: 120px;
+        resize: vertical;
+        padding: 14px 16px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: var(--bg);
+        color: var(--ink);
+        font: 15px/1.6 inherit;
+      }
+
+      #tryBox:focus {
+        outline: 2px solid var(--accent-ring);
+        outline-offset: 1px;
+      }
+
+      .demo-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 32px;
+        font-size: 13px;
+        color: var(--ink-3);
+      }
+
+      #tryPill {
+        display: none;
+      }
+
+      #tryPill.show {
+        display: inline-flex;
+      }
+
+      /* Feature grid */
+      .feature-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+        gap: 16px;
+      }
+
+      .feature-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .feature-card h3 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+      }
+
+      .feature-card p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--ink-2);
+      }
+
+      .feature-example {
+        margin-top: auto;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+        font-size: 13px;
+        color: var(--ink-3);
+      }
+
+      /* Downloads */
+      .dl-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+      }
+
+      .dl-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .dl-card h3 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+      }
+
+      .dl-card p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--ink-2);
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 28px 0 44px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        color: var(--ink-3);
+      }
+
+      @media (max-width: 860px) {
+        .hero {
+          grid-template-columns: 1fr;
+          min-height: auto;
+          padding: 40px 0 48px;
+        }
+        .nav-links {
+          gap: 16px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <nav>
+        <a class="brand" href="#">
+          <svg
+            width="24"
+            height="24"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect width="24" height="24" rx="6" fill="#0f6b6d" />
+            <rect x="6" y="9" width="2.4" height="6" rx="1.2" fill="#e6f5f5" />
+            <rect
+              x="10.8"
+              y="5.5"
+              width="2.4"
+              height="13"
+              rx="1.2"
+              fill="#e6f5f5"
+            />
+            <rect
+              x="15.6"
+              y="8"
+              width="2.4"
+              height="8"
+              rx="1.2"
+              fill="#e6f5f5"
+            />
+          </svg>
+          <span>Mandy</span>
+        </a>
+        <div class="nav-links">
+          <a href="#try">Try it</a>
+          <a href="#features">Features</a>
+          <a href="#download">Download</a>
+          <a
+            href="https://github.com/Axyl07/Mandy"
+            target="_blank"
+            rel="noopener"
+            >GitHub</a
+          >
+        </div>
+      </nav>
+
+      <header class="hero">
+        <div>
+          <h1>Private desktop dictation that finishes the edit for you</h1>
+          <p class="hero-sub">
+            Hold a shortcut, speak naturally, and paste clean, context-aware
+            text into any app. Speech recognition and local LLM cleanup run on
+            your own hardware by default, with optional cloud failover across
+            Windows, macOS, and Linux.
+          </p>
+          <div class="hero-actions">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/Axyl07/Mandy/releases/latest"
+              target="_blank"
+              rel="noopener"
+            >
+              Download latest release
+            </a>
+            <a class="btn btn-secondary" href="#try">Try in browser</a>
+          </div>
+          <p class="hero-meta">
+            MIT licensed · Windows, macOS, Linux · Signed in-app auto-updates ·
+            Built on Handy
+          </p>
+        </div>
+
+        <div class="preview-card" aria-label="Example Mandy cleanup pipeline">
+          <div class="preview-head">
+            <span class="preview-context"
+              >Display OCR: Tripo3D Studio · VS Code</span
+            >
+            <span>Style: Auto (Technical)</span>
+          </div>
+          <div class="preview-block">
+            <div class="preview-label">Raw speech transcript</div>
+            <div class="preview-raw">
+              um make the processing one hundred times faster and open tripod
+              option one two or three new line thanks press enter
+            </div>
+          </div>
+          <div class="preview-block">
+            <div class="preview-label">Cleaned output pasted at cursor</div>
+            <div class="preview-clean">
+              Make the processing <span class="term">100x faster</span> and open
+              <span class="term">Tripo3D</span> option
+              <span class="term">1, 2, or 3</span>.<br />
+              Thanks.
+            </div>
+          </div>
+          <div class="pill-stage">
+            <div class="overlay-pill" aria-hidden="true">
+              <span class="pill-dot"></span>
+              <span class="pill-wave">
+                <span style="height: 6px"></span>
+                <span style="height: 12px"></span>
+                <span style="height: 16px"></span>
+                <span style="height: 10px"></span>
+                <span style="height: 18px"></span>
+                <span style="height: 12px"></span>
+                <span style="height: 7px"></span>
+              </span>
+              <span class="pill-x">×</span>
+            </div>
+            <span class="latency-meta"
+              >Local Gemma 3 4B · ~320 ms · Enter sent</span
+            >
+          </div>
+        </div>
+      </header>
+
+      <section id="try">
+        <h2>Try push-to-talk in your browser</h2>
+        <p class="section-lead">
+          Bind a key below, click inside the box, and hold to dictate using your
+          browser's Web Speech API (Chrome or Edge). The desktop app runs
+          offline models and pastes into any window.
+        </p>
+        <div class="demo-panel">
+          <div class="demo-bar">
+            <div class="demo-step">
+              <span>1. Talk key</span>
+              <button type="button" class="key-btn" id="keyBtn">
+                Click, then press a key
+              </button>
+            </div>
+            <div class="overlay-pill" id="tryPill" aria-hidden="true">
+              <span class="pill-dot"></span>
+              <span class="pill-wave">
+                <span style="height: 7px"></span>
+                <span style="height: 14px"></span>
+                <span style="height: 10px"></span>
+                <span style="height: 16px"></span>
+                <span style="height: 9px"></span>
+              </span>
+            </div>
+          </div>
+          <textarea
+            id="tryBox"
+            placeholder="2. Click here so the cursor blinks, then hold your talk key and speak"
+            spellcheck="false"
+          ></textarea>
+          <div class="demo-foot">
+            <span id="tryMsg">No audio leaves your browser in this demo</span>
+            <span>Works with <kbd>Hold</kbd> or desktop <kbd>Tap</kbd></span>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2>Built for low latency and low system load</h2>
+        <p class="section-lead">
+          Native Rust and Tauri 2 desktop architecture with no Electron
+          overhead, isolated transcription workers, and automatic VRAM
+          unloading.
+        </p>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>Offline local LLM + incremental cleanup</h3>
+            <p>
+              Managed <code>llama-server</code> sidecar (CUDA, Vulkan, Metal,
+              CPU) warms on keypress, cleans completed sentences while you still
+              speak, and unloads automatically when idle.
+            </p>
+            <div class="feature-example">
+              Short trivial phrases under 7 words skip the LLM for
+              sub-millisecond paste
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>Full-display OCR and phonetic rescue</h3>
+            <p>
+              Reads active windows, accessibility trees, and offline Windows
+              display OCR while masking denylisted password managers before OCR
+              ever sees the pixels.
+            </p>
+            <div class="feature-example">
+              Spoken "tripod" matches visible "Tripo3D" on screen
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>Spoken snippets and voice commands</h3>
+            <p>
+              Expand short spoken triggers into full URLs or multi-line
+              templates preserved verbatim, plus inline "new line", "new
+              paragraph", and trailing "press enter".
+            </p>
+            <div class="feature-example">
+              "my booking link press enter" pastes your link and submits
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>Wake-phrase and selection edit mode</h3>
+            <p>
+              Highlight text to rewrite it silently via OS accessibility APIs
+              without touching your clipboard, or say "Hey Mandy, ..." to
+              generate fresh text at an empty cursor.
+            </p>
+            <div class="feature-example">
+              Synthetic Ctrl+C is strictly blocked inside terminal emulators
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>Per-app tones and 1-click style modes</h3>
+            <p>
+              Automatically adapts tone across chat, email, docs, and code
+              editors—or override with 1 click in settings or the system tray
+              (Clean, Email, Chat, AI prompt, Notes, Raw).
+            </p>
+            <div class="feature-example">
+              Formats "one hundred times faster" as "100x faster" and "1, 2, or
+              3"
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>Hybrid cloud failover and stats</h3>
+            <p>
+              Run 100% local or switch to Cerebras, Groq, OpenAI, Anthropic,
+              OpenRouter, or Bedrock with automatic offline fallback to local
+              <code>llama-server</code> and local WPM stats.
+            </p>
+            <div class="feature-example">
+              Clickable left teal pill button finishes recording without
+              stealing focus
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="download">
+        <h2>Download Mandy</h2>
+        <p class="section-lead">
+          All releases include Tauri <code>minisign</code> updater signatures
+          for verified in-app auto-updates.
+        </p>
+        <div class="dl-grid">
+          <div class="dl-card">
+            <h3>Windows (x64 &amp; ARM64)</h3>
+            <p>
+              NSIS <code>.exe</code> and <code>.msi</code> installers (~17 MB).
+              Supports CUDA 12.4, Vulkan, and CPU local models.
+            </p>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/Axyl07/Mandy/releases/latest"
+              target="_blank"
+              rel="noopener"
+            >
+              Get Windows installer
+            </a>
+          </div>
+          <div class="dl-card">
+            <h3>macOS (Apple Silicon &amp; Intel)</h3>
+            <p>
+              Signed updater <code>.dmg</code> bundles with Metal acceleration
+              and native Accessibility context.
+            </p>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/Axyl07/Mandy/releases/latest"
+              target="_blank"
+              rel="noopener"
+            >
+              Get macOS installer
+            </a>
+          </div>
+          <div class="dl-card">
+            <h3>Linux (x64 &amp; ARM64)</h3>
+            <p>
+              <code>.AppImage</code>, <code>.deb</code>, and
+              <code>.rpm</code> packages with Hyprland, Sway, X11, and AT-SPI2
+              support.
+            </p>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/Axyl07/Mandy/releases/latest"
+              target="_blank"
+              rel="noopener"
+            >
+              Get Linux package
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <footer>
+        <span
+          >Mandy · MIT License · Built on
+          <a
+            href="https://github.com/cjpais/Handy"
+            target="_blank"
+            rel="noopener"
+            >Handy</a
+          ></span
+        >
+        <span
+          ><a
+            href="https://github.com/Axyl07/Mandy"
+            target="_blank"
+            rel="noopener"
+            >Source</a
+          >
+          ·
+          <a
+            href="https://github.com/Axyl07/Mandy/issues"
+            target="_blank"
+            rel="noopener"
+            >Issues</a
+          >
+          ·
+          <a
+            href="https://github.com/Axyl07/Mandy/releases"
+            target="_blank"
+            rel="noopener"
+            >Releases</a
+          ></span
+        >
+      </footer>
+    </div>
+
+    <script>
+      (function () {
+        var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        var keyBtn = document.getElementById("keyBtn");
+        var box = document.getElementById("tryBox");
+        var pill = document.getElementById("tryPill");
+        var msg = document.getElementById("tryMsg");
+        var boundCode = null;
+        var binding = false;
+        var rec = null;
+        var active = false;
+        var start = 0;
+        var end = 0;
+        var base = "";
+
+        function labelKey(k) {
+          if (k === " ") return "Space";
+          return k.length === 1 ? k.toUpperCase() : k;
+        }
+
+        if (!SR) {
+          msg.textContent =
+            "Browser demo requires Chrome or Edge. The desktop app works natively offline.";
+          keyBtn.disabled = true;
+          return;
+        }
+
+        keyBtn.addEventListener("click", function () {
+          binding = true;
+          keyBtn.textContent = "Press any key...";
+          keyBtn.className = "key-btn waiting";
+        });
+
+        function stopDemo() {
+          if (!active) return;
+          active = false;
+          pill.classList.remove("show");
+          try {
+            rec && rec.stop();
+          } catch (_) {}
+        }
+
+        document.addEventListener("keydown", function (e) {
+          if (binding) {
+            e.preventDefault();
+            boundCode = e.code;
+            binding = false;
+            keyBtn.textContent = labelKey(e.key);
+            keyBtn.className = "key-btn bound";
+            msg.textContent =
+              "Click inside the box, then hold " +
+              labelKey(e.key) +
+              " and speak";
+            return;
+          }
+
+          if (boundCode && e.code === boundCode) {
+            if (document.activeElement !== box) {
+              msg.textContent =
+                "Click inside the text box first so the cursor is active";
+              return;
+            }
+            e.preventDefault();
+            if (e.repeat || active) return;
+            active = true;
+            start = box.selectionStart;
+            end = box.selectionEnd;
+            base = box.value;
+            rec = new SR();
+            rec.lang = navigator.language || "en-US";
+            rec.interimResults = true;
+            rec.continuous = true;
+            var latest = "";
+            rec.onresult = function (ev) {
+              var out = "";
+              for (var i = 0; i < ev.results.length; i++) {
+                out += ev.results[i][0].transcript;
+              }
+              latest = out;
+              box.value = base.slice(0, start) + out + base.slice(end);
+              var pos = start + out.length;
+              box.setSelectionRange(pos, pos);
+            };
+            rec.onerror = function (ev) {
+              msg.textContent =
+                ev.error === "not-allowed"
+                  ? "Allow microphone permission to try the demo"
+                  : "Microphone error: " + ev.error;
+              stopDemo();
+            };
+            rec.onend = function () {
+              pill.classList.remove("show");
+              active = false;
+              if (latest) {
+                var pos = start + latest.length;
+                box.focus();
+                box.setSelectionRange(pos, pos);
+              }
+            };
+            try {
+              rec.start();
+              pill.classList.add("show");
+              msg.textContent = "Listening — release key to finish";
+            } catch (_) {
+              active = false;
+            }
+          }
+        });
+
+        document.addEventListener("keyup", function (e) {
+          if (boundCode && e.code === boundCode && active) {
+            e.preventDefault();
+            stopDemo();
+          }
+        });
+        window.addEventListener("blur", stopDemo);
+      })();
+    </script>
+  </body>
+</html>

@@ -35,6 +35,10 @@ const DEFAULT_CONTEXT_CONFIG: Required<ContextConfig> = {
   custom_profiles: [],
   privacy_denylist: DEFAULT_PRIVACY_DENYLIST,
   cloud_to_local_fallback: true,
+  voice_commands_enabled: true,
+  wake_command_enabled: true,
+  command_wake_word: "Mandy",
+  short_utterance_fast_path: true,
 };
 
 export const ContextSettingsPanel: React.FC = React.memo(() => {
@@ -59,6 +63,7 @@ export const ContextSettingsPanel: React.FC = React.memo(() => {
   const [profileToneDraft, setProfileToneDraft] = useState<ToneStyle>("casual");
   const [profileNoteDraft, setProfileNoteDraft] = useState("");
   const [denylistDraft, setDenylistDraft] = useState("");
+  const [wakeWordDraft, setWakeWordDraft] = useState<string | null>(null);
 
   const patchConfig = useCallback(
     async (patch: Partial<ContextConfig>) => {
@@ -211,6 +216,79 @@ export const ContextSettingsPanel: React.FC = React.memo(() => {
           grouped={true}
         />
       )}
+
+      <ToggleSwitch
+        checked={config.voice_commands_enabled}
+        onChange={(checked) =>
+          void patchConfig({ voice_commands_enabled: checked })
+        }
+        isUpdating={busy}
+        label={t("settings.postProcessing.context.voiceCommands.title")}
+        description={t(
+          "settings.postProcessing.context.voiceCommands.description",
+        )}
+        descriptionMode="tooltip"
+        grouped={true}
+      />
+
+      <ToggleSwitch
+        checked={config.wake_command_enabled}
+        onChange={(checked) =>
+          void patchConfig({ wake_command_enabled: checked })
+        }
+        isUpdating={busy}
+        label={t("settings.postProcessing.context.wakeCommand.title")}
+        description={t(
+          "settings.postProcessing.context.wakeCommand.description",
+        )}
+        descriptionMode="tooltip"
+        grouped={true}
+      />
+
+      {config.wake_command_enabled && (
+        <SettingContainer
+          title={t("settings.postProcessing.context.wakeWord.title")}
+          description={t(
+            "settings.postProcessing.context.wakeWord.description",
+          )}
+          descriptionMode="tooltip"
+          layout="horizontal"
+          grouped={true}
+        >
+          <Input
+            type="text"
+            variant="compact"
+            className="w-40"
+            value={wakeWordDraft ?? config.command_wake_word}
+            onChange={(e) => setWakeWordDraft(e.target.value)}
+            onBlur={() => {
+              if (wakeWordDraft !== null) {
+                const next = wakeWordDraft.trim() || "Mandy";
+                setWakeWordDraft(null);
+                if (next !== config.command_wake_word) {
+                  void patchConfig({ command_wake_word: next });
+                }
+              }
+            }}
+            placeholder={t(
+              "settings.postProcessing.context.wakeWord.placeholder",
+            )}
+            disabled={busy}
+          />
+        </SettingContainer>
+      )}
+
+      <ToggleSwitch
+        checked={config.short_utterance_fast_path}
+        onChange={(checked) =>
+          void patchConfig({ short_utterance_fast_path: checked })
+        }
+        isUpdating={busy}
+        label={t("settings.postProcessing.context.fastPath.title")}
+        description={t("settings.postProcessing.context.fastPath.description")}
+        descriptionMode="tooltip"
+        grouped={true}
+      />
 
       {isCloudPrimary && (
         <ToggleSwitch
