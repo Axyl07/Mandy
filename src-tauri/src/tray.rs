@@ -1096,7 +1096,7 @@ mod tests {
             update_checks_enabled: true,
             language: None,
             post_process_enabled: false,
-            style_mode: settings::StyleMode::Auto,
+            style_mode: crate::settings::StyleMode::Auto,
         }
     }
 
