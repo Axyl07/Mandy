@@ -13,6 +13,21 @@ on:
         required: false
         type: boolean
         default: false
+      existing_release_id:
+        description: "Optional existing draft release ID to append missing platform asset(s) into"
+        required: false
+        type: string
+        default: ""
+      only_target:
+        description: "Optional single target filter (e.g. aarch64-apple-darwin) when appending to existing_release_id"
+        required: false
+        type: string
+        default: ""
+      macos_arm64_runner:
+        description: "Runner for Apple Silicon macOS (macos-26 for Apple Intelligence SDK, or macos-latest fallback)"
+        required: false
+        type: string
+        default: "macos-26"
 
 jobs:
   create-release:
@@ -22,6 +37,7 @@ jobs:
     outputs:
       release-id: ${{ steps.create-release.outputs.result }}
       version: ${{ steps.get-version.outputs.version }}
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -34,11 +50,34 @@ jobs:
           echo "Application version from tauri.conf.json: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Create Draft Release
+      - name: Build target matrix
+        id: build-matrix
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const macArmRunner = '${{ inputs.macos_arm64_runner }}'.trim() || 'macos-26';
+            const onlyTarget = '${{ inputs.only_target }}'.trim();
+            const all = [
+              { platform: macArmRunner, args: '--target aarch64-apple-darwin', target: 'aarch64-apple-darwin' },
+              { platform: 'macos-latest', args: '--target x86_64-apple-darwin', target: 'x86_64-apple-darwin' },
+              { platform: 'ubuntu-22.04', args: '--bundles deb', target: 'x86_64-unknown-linux-gnu' },
+              { platform: 'ubuntu-24.04', args: '--bundles appimage,rpm', target: 'x86_64-unknown-linux-gnu' },
+              { platform: 'ubuntu-24.04-arm', args: '--bundles appimage,deb,rpm', target: 'aarch64-unknown-linux-gnu' },
+              { platform: 'windows-latest', args: '', target: 'x86_64-pc-windows-msvc' },
+              { platform: 'windows-11-arm', args: '--target aarch64-pc-windows-msvc', target: 'aarch64-pc-windows-msvc' },
+            ];
+            const include = onlyTarget ? all.filter((entry) => entry.target === onlyTarget) : all;
+            core.setOutput('matrix', JSON.stringify({ include }));
+
+      - name: Create or Reuse Draft Release
         id: create-release
         uses: actions/github-script@v9
         with:
           script: |
+            const existing = '${{ inputs.existing_release_id }}'.trim();
+            if (existing) {
+              return existing;
+            }
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -56,29 +95,7 @@ jobs:
     needs: create-release
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: "macos-26" # for Arm based macs (M1 and above). Uses macOS 26 for Apple Intelligence SDK.
-            args: "--target aarch64-apple-darwin"
-            target: "aarch64-apple-darwin"
-          - platform: "macos-latest" # for Intel based macs.
-            args: "--target x86_64-apple-darwin"
-            target: "x86_64-apple-darwin"
-          - platform: "ubuntu-22.04" # Build .deb on 22.04
-            args: "--bundles deb"
-            target: "x86_64-unknown-linux-gnu"
-          - platform: "ubuntu-24.04" # Build AppImage and RPM on 24.04
-            args: "--bundles appimage,rpm"
-            target: "x86_64-unknown-linux-gnu"
-          - platform: "ubuntu-24.04-arm" # Build for ARM64 Linux
-            args: "--bundles appimage,deb,rpm"
-            target: "aarch64-unknown-linux-gnu"
-          - platform: "windows-latest"
-            args: ""
-            target: "x86_64-pc-windows-msvc"
-          - platform: "windows-11-arm" # for ARM64 Windows runner
-            args: "--target aarch64-pc-windows-msvc"
-            target: "aarch64-pc-windows-msvc"
+      matrix: ${{ fromJson(needs.create-release.outputs.matrix) }}
 
     uses: ./.github/workflows/build.yml
     with:
