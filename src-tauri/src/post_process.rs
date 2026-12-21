@@ -778,6 +778,21 @@ async fn run_stage2_with_continuation(
         return PostProcessOutcome::Failed;
     };
 
+    let selected_text = request
+        .context
+        .filter(|c| !c.redacted_for_privacy)
+        .and_then(|c| c.selected_text.as_deref());
+
+    // Pre-apply strictly high-confidence, non-common on-screen OCR rescues (e.g.
+    // "Sentry oni 3GS" -> "santioni-threejs", "Cash OS" -> "cachy os") BEFORE Stage-2 LLM
+    // so small 4B models see the exact on-screen identifier directly in <transcript> instead
+    // of hesitating or dropping syllables, while common English words remain 100% untouched.
+    let pre_rescued_input = if wake_instruction.is_none() && selected_text.is_none() {
+        context::apply_screen_term_replacements(&snippet_safe_input, request.context)
+    } else {
+        snippet_safe_input.clone()
+    };
+
     let (system_prompt, effective_raw_for_llm) = if let Some(ref instruction) = wake_instruction {
         let sys = build_system_prompt(
             WAKE_GENERATE_SYSTEM_PROMPT,
@@ -788,13 +803,13 @@ async fn run_stage2_with_continuation(
     } else {
         let mut base = prompt_template;
         if !snippet_tokens.is_empty()
-            || snippet_safe_input.contains("[[NL]]")
-            || snippet_safe_input.contains("[[NP]]")
+            || pre_rescued_input.contains("[[NL]]")
+            || pre_rescued_input.contains("[[NP]]")
         {
             base.push_str("\n\nKeep placeholder tokens like [[NL]], [[NP]], and [[SNIP_0]] exactly as written.");
         }
         let sys = build_system_prompt(&base, request.custom_words, request.dictionary_mappings);
-        (sys, snippet_safe_input.as_str())
+        (sys, pre_rescued_input.as_str())
     };
 
     let user_content = context::format_user_message_with_context_and_style(
@@ -803,10 +818,6 @@ async fn run_stage2_with_continuation(
         previous_cleaned_tail,
         settings.style_mode,
     );
-    let selected_text = request
-        .context
-        .filter(|c| !c.redacted_for_privacy)
-        .and_then(|c| c.selected_text.as_deref());
     let max_tokens = if wake_instruction.is_some() && selected_text.is_none() {
         // Generative wake command ("Hey Mandy, write a short email...") needs generous room.
         1024
