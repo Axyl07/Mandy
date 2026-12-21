@@ -3029,7 +3029,12 @@ pub fn match_screen_terms_detailed(
                         // never matching 2-word UI phrases like "Ask anything".
                         let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
                         let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
-                        if p_jw >= 0.88 && p_lev >= 0.75 && jw >= 0.80 && lev >= 0.65 {
+                        let jw_floor = if p_jw >= 0.92 && p_lev >= 0.80 {
+                            0.74
+                        } else {
+                            0.80
+                        };
+                        if p_jw >= 0.88 && p_lev >= 0.75 && jw >= jw_floor && lev >= 0.65 {
                             0.88
                         } else {
                             0.0
