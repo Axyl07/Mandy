@@ -2457,15 +2457,16 @@ fn voiced_class_key(phon: &str) -> String {
 }
 
 fn is_distinctive_term(term: &str) -> bool {
-    let mut has_upper = false;
+    let mut upper_count = 0usize;
     let mut has_lower = false;
     let mut has_digit = false;
     let mut has_symbol = false;
     for (i, ch) in term.chars().enumerate() {
         if ch.is_ascii_uppercase() {
-            has_upper = true;
+            upper_count += 1;
             if i > 0 {
-                // Interior uppercase (CamelCase / PascalCase / acronyms) is strongly distinctive.
+                // Interior uppercase (CamelCase / PascalCase / acronyms like Tripo3D, CachyOS, RTX)
+                // is strongly distinctive.
                 return true;
             }
         } else if ch.is_ascii_lowercase() {
@@ -2476,7 +2477,15 @@ fn is_distinctive_term(term: &str) -> bool {
             has_symbol = true;
         }
     }
-    has_digit || has_symbol || (has_upper && has_lower) || has_upper
+    if has_digit || has_symbol || upper_count >= 2 {
+        return true;
+    }
+    if upper_count == 1 && has_lower {
+        // Plain sentence-start or menu-bar Title Case of a common everyday English word
+        // (e.g. "Run", "File", "Edit", "Check", "You") is NOT a distinctive proper noun.
+        return !is_common_english_word(&term.to_ascii_lowercase());
+    }
+    upper_count > 0
 }
 
 fn clean_token_edges(raw: &str) -> &str {
@@ -2851,12 +2860,21 @@ pub fn match_screen_terms_detailed(
 
                 // Exact or near-exact phonetic consonant-skeleton match (handles "cash os" <->
                 // "cachy os"/"cachyos", "jama three" <-> "Gemma 3", "roku" <-> "ryoku",
-                // "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl", "zoo stand" <-> "zustand").
+                // "nick sauce" <-> "nixos", "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl",
+                // "zoo stand" <-> "zustand").
                 let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
-                    if probe.phon == cand_phon
-                        && probe.phon.len() >= 2
-                        && (jw >= 0.68 || lev >= 0.45)
-                    {
+                    let exact_phon_ok = if probe.phon == cand_phon {
+                        if probe.phon.len() >= 3 {
+                            jw >= 0.60 || lev >= 0.40
+                        } else if probe.phon.len() == 2 {
+                            jw >= 0.68 || lev >= 0.45
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if exact_phon_ok {
                         0.94
                     } else {
                         let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
@@ -5746,7 +5764,9 @@ Reviewer: Kaelith Vance
         let matched_kubectl =
             match_screen_terms_for_transcript("run cube ctl apply on staging", ocr_corpus);
         assert!(
-            matched_kubectl.iter().any(|t| t == "kubectl"),
+            matched_kubectl
+                .iter()
+                .any(|t| t == "kubectl" || t == "kubectl apply"),
             "expected kubectl in matched terms, got {:?}",
             matched_kubectl
         );
