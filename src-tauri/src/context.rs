@@ -4868,7 +4868,7 @@ fn capture_for_snapshot(
         resolved_profile_name,
         resolved_custom_instructions,
         screen_context: if config.screen_context_enabled {
-            screen_context
+            screen_context.clone()
         } else {
             None
         },
@@ -4880,7 +4880,7 @@ fn capture_for_snapshot(
         redacted_for_privacy: false,
         is_terminal,
         active_screen_text: if config.screen_context_enabled {
-            screen_context.clone()
+            screen_context
         } else {
             None
         },
@@ -5430,7 +5430,7 @@ fn capture_for_snapshot(
         resolved_profile_name,
         resolved_custom_instructions,
         screen_context: if config.screen_context_enabled {
-            screen_context
+            screen_context.clone()
         } else {
             None
         },
@@ -5442,7 +5442,7 @@ fn capture_for_snapshot(
         redacted_for_privacy: false,
         is_terminal,
         active_screen_text: if config.screen_context_enabled {
-            screen_context.clone()
+            screen_context
         } else {
             None
         },
