@@ -2414,6 +2414,9 @@ fn normalize_for_matching(input: &str) -> String {
             out.push_str(d);
             continue;
         }
+        // Normalize unambiguous embedded "three" inside tech identifiers (e.g. "threejs" -> "3js",
+        // "santioni-threejs" -> "santioni3js", "webthree" -> "web3").
+        let lower = lower.replace("three", "3");
         let chars: Vec<char> = lower.chars().collect();
         for (i, &ch) in chars.iter().enumerate() {
             if ch == '0'
@@ -2716,6 +2719,11 @@ pub fn match_screen_terms_detailed(
         if norm.len() >= 5 && seen_probes.insert((norm.clone(), 3)) {
             let phon = phonetic_key(&orig);
             let voiced = voiced_class_key(&phon);
+            let l1 = tri[1].clean.to_ascii_lowercase();
+            let n1 = normalize_for_matching(&tri[1].clean);
+            let all_common = (is_common_english_word(&l0) || is_common_english_word(&n0))
+                && (is_common_english_word(&l1) || is_common_english_word(&n1))
+                && (is_common_english_word(&l2) || is_common_english_word(&n2));
             probes.push(SpokenProbe {
                 spoken_orig: orig,
                 norm,
@@ -2723,7 +2731,7 @@ pub fn match_screen_terms_detailed(
                 voiced,
                 word_start: idx,
                 word_count: 3,
-                is_common: false,
+                is_common: all_common,
             });
         }
     }
@@ -3014,12 +3022,14 @@ pub fn match_screen_terms_detailed(
                     };
                     if exact_phon_ok {
                         0.94
-                    } else if probe.word_count == 1 && !cand.is_phrase {
-                        // Fuzzy phonetic similarity ONLY for single non-common words (never
-                        // for multi-word probes, preventing "screen thing" -> "Ask anything").
+                    } else if !probe.is_common && !cand.is_phrase {
+                        // High-precision fuzzy phonetic match for non-common spoken words or
+                        // multi-word splits targeting a single compound/branch/brand token
+                        // (e.g. "Sentry oni 3GS" -> "santioni-threejs", "Sentry oni" -> "santioni"),
+                        // never matching 2-word UI phrases like "Ask anything".
                         let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
                         let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
-                        if p_jw >= 0.88 && p_lev >= 0.75 && jw >= 0.82 && lev >= 0.65 {
+                        if p_jw >= 0.88 && p_lev >= 0.75 && jw >= 0.80 && lev >= 0.65 {
                             0.88
                         } else {
                             0.0
@@ -5985,6 +5995,38 @@ Workload Ticket Repositories GitHub GH Actions screenshots queue clears Let
             m287.is_empty(),
             "expected zero OCR matches for plain English row 287, got {:?}",
             m287
+        );
+
+        // Right-panel git branch rescue: "Sentry oni 3GS" and "Santoni 3js" -> "santioni-threejs"
+        let branch_ocr = "Handy main\nportfolio santioni-threejs\naudio-interface master\n";
+        let branch_ctx = ContextCapture {
+            app_name: "T3 Code (Nightly).exe".into(),
+            window_title: "T3 Code".into(),
+            active_screen_text: Some(branch_ocr.to_string()),
+            full_screen_text: Some(branch_ocr.to_string()),
+            ..Default::default()
+        };
+        let m_sentry = match_screen_terms_for_context(
+            "We are still working in the Handy main branch, and the Sentry oni 3GS project.",
+            Some(&branch_ctx),
+        );
+        assert!(
+            m_sentry
+                .iter()
+                .any(|m| m.spoken == "Sentry oni 3GS" && m.screen_term == "santioni-threejs"),
+            "expected Sentry oni 3GS -> santioni-threejs, got {:?}",
+            m_sentry
+        );
+        let m_santoni = match_screen_terms_for_context(
+            "In the portfolio section it says Santoni 3js.",
+            Some(&branch_ctx),
+        );
+        assert!(
+            m_santoni
+                .iter()
+                .any(|m| m.spoken == "Santoni 3js" && m.screen_term == "santioni-threejs"),
+            "expected Santoni 3js -> santioni-threejs, got {:?}",
+            m_santoni
         );
     }
 
