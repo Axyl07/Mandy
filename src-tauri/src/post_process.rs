@@ -911,18 +911,24 @@ async fn run_stage2_with_continuation(
     };
 
     // Deterministic safety net: ensure explicit spoken -> written dictionary mappings,
-    // high-confidence on-screen OCR term rescues, protected snippets, and unambiguous
-    // numeric/multiplier forms always land cleanly (even if a small 4B model missed one).
-    let apply_screen_rescue = wake_instruction.is_none() && selected_text.is_none();
+    // protected snippets, and unambiguous numeric/multiplier forms always land cleanly.
+    // Note: we intentionally do NOT run regex OCR auto-replacement over Stage-2 LLM output
+    // because the LLM has full sentence context to decide whether an on-screen term applies;
+    // regex OCR rescue runs only in Raw/non-LLM/fallback paths.
     match outcome {
         PostProcessOutcome::Done(text) => {
+            // Guard against small-model prompt regurgitation (e.g. echoing Personal Dictionary
+            // or <context> headers into the output): fall back cleanly instead of pasting garbage.
+            if text.contains("Personal Dictionary (always prefer")
+                || text.contains("Personal Dictation (always prefer")
+                || text.contains("<context>")
+                || text.contains("</context>")
+            {
+                warn!("Stage-2 LLM echoed prompt/context markers; rejecting corrupted output");
+                return PostProcessOutcome::Failed;
+            }
             let mapped = apply_dictionary_mappings_fallback(&text, request.dictionary_mappings);
-            let rescued = if apply_screen_rescue {
-                context::apply_screen_term_replacements(&mapped, request.context)
-            } else {
-                mapped
-            };
-            let normalized = normalize_spoken_numbers_and_multipliers(&rescued);
+            let normalized = normalize_spoken_numbers_and_multipliers(&mapped);
             let restored =
                 restore_voice_snippets(&normalized, &snippet_tokens, &settings.voice_snippets);
             PostProcessOutcome::Done(restored)
@@ -1142,10 +1148,10 @@ impl SpeculativeCleaner {
             }
         }
 
-        // Wait briefly (up to 450 ms) if a speculative chunk is just finishing on the GPU
-        // so we reuse its work and don't contend on `--parallel 1`.
+        // Wait briefly (up to 1500 ms) if a speculative chunk is already running on the GPU
+        // so we reuse its work and never fire a duplicate identical completion on `--parallel 1`.
         if wait_needed {
-            let wait_deadline = Instant::now() + Duration::from_millis(450);
+            let wait_deadline = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < wait_deadline {
                 let still_running = {
                     let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1194,10 +1200,8 @@ impl SpeculativeCleaner {
                             &cleaned_output,
                             request.dictionary_mappings,
                         );
-                        let rescued =
-                            context::apply_screen_term_replacements(&mapped, request.context);
                         return PostProcessOutcome::Done(normalize_spoken_numbers_and_multipliers(
-                            &rescued,
+                            &mapped,
                         ));
                     }
 
@@ -1223,9 +1227,7 @@ impl SpeculativeCleaner {
                     .await
                     {
                         let combined = join_cleaned_segments(&cleaned_output, &cleaned_tail);
-                        let rescued =
-                            context::apply_screen_term_replacements(&combined, request.context);
-                        return PostProcessOutcome::Done(rescued);
+                        return PostProcessOutcome::Done(combined);
                     }
                 } else {
                     debug!(

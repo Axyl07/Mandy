@@ -20,9 +20,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const MAX_SCREEN_CONTEXT_CHARS: usize = 1200;
+const MAX_SCREEN_CONTEXT_CHARS: usize = 350;
 const MAX_FULL_SCREEN_TEXT_CHARS: usize = 48_000;
-const MAX_MATCHED_SCREEN_TERMS: usize = 20;
+const MAX_MATCHED_SCREEN_TERMS: usize = 8;
 const MAX_SCREEN_CANDIDATES: usize = 12_000;
 const MAX_SELECTED_TEXT_CHARS: usize = 4000;
 const MAX_WINDOW_TITLE_CHARS: usize = 160;
@@ -839,13 +839,17 @@ pub fn format_user_message_with_context_and_style(
                 .collect();
 
             if !detailed_matches.is_empty() {
-                let mut block = String::from(
-                    "On-screen terms matching spoken words (the user is looking at these exact spellings on screen; replace each misheard spoken word/phrase with the exact on-screen term):",
-                );
-                for m in &detailed_matches {
-                    block.push_str(&format!("\n- \"{}\" -> \"{}\"", m.spoken, m.screen_term));
-                }
-                lines.push(block);
+                // Keep a single compact non-bulleted line so small 4B models never confuse
+                // this with the system prompt's Personal Dictionary bullet list and never
+                // regurgitate prompt headers into the dictated output.
+                let formatted_pairs: Vec<String> = detailed_matches
+                    .iter()
+                    .map(|m| format!("{} (heard as \"{}\")", m.screen_term, m.spoken))
+                    .collect();
+                lines.push(format!(
+                    "On-screen terms matching spoken words (use ONLY if clearly misheard in <transcript>): {}",
+                    formatted_pairs.join(", ")
+                ));
             }
 
             if let Some(snippet) = select_relevant_screen_snippet(
@@ -855,7 +859,7 @@ pub fn format_user_message_with_context_and_style(
                 MAX_SCREEN_CONTEXT_CHARS,
             ) {
                 lines.push(format!(
-                    "Visible screen text (for spelling/terminology reference only): {}",
+                    "Visible screen text (for spelling reference only; never copy into output): {}",
                     snippet
                 ));
             }
@@ -948,7 +952,9 @@ const FUNCTION_STOPWORDS: &[&str] = &[
     "these", "they", "this", "those", "through", "to", "too", "under", "until", "up", "us", "very",
     "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "whose", "why",
     "will", "with", "would", "yet", "you", "your", "yours", "youre", "ive", "dont", "cant", "wont",
-    "isnt", "arent", "wasnt", "werent", "didnt", "doesnt", "hadnt", "hasnt", "havent",
+    "isnt", "arent", "wasnt", "werent", "didnt", "doesnt", "hadnt", "hasnt", "havent", "thats",
+    "whats", "whos", "wheres", "heres", "theres", "lets", "hes", "shes", "theyre", "weve", "youve",
+    "theyve", "ill", "youll", "theyll", "well", "id", "youd", "theyd",
 ];
 
 /// High-frequency everyday English words & common UI chrome words.
@@ -974,6 +980,7 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "after",
     "again",
     "against",
+    "aggressive",
     "agree",
     "ahead",
     "alert",
@@ -1645,6 +1652,7 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "otherwise",
     "outside",
     "overall",
+    "overlaid",
     "overlay",
     "own",
     "owner",
@@ -1748,12 +1756,17 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "projects",
     "prompt",
     "prompts",
+    "pronounce",
+    "pronunciation",
     "proper",
     "properly",
     "protect",
     "provide",
     "provider",
     "public",
+    "publish",
+    "published",
+    "publishing",
     "pull",
     "push",
     "pushed",
@@ -1811,11 +1824,15 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "render",
     "repeat",
     "replace",
+    "replaced",
+    "replacement",
     "replied",
     "reply",
     "replying",
     "report",
     "repo",
+    "repository",
+    "repositories",
     "request",
     "require",
     "required",
@@ -2132,6 +2149,8 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "throw",
     "thursday",
     "thus",
+    "ticket",
+    "tickets",
     "tier",
     "tight",
     "time",
@@ -2223,6 +2242,7 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "using",
     "usual",
     "usually",
+    "utilize",
     "valid",
     "value",
     "values",
@@ -2298,7 +2318,11 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "work",
     "worked",
     "worker",
+    "workflow",
+    "workflows",
     "working",
+    "workload",
+    "workloads",
     "works",
     "workspace",
     "world",
@@ -2330,7 +2354,34 @@ fn is_function_stopword(lower: &str) -> bool {
 }
 
 fn is_common_english_word(lower: &str) -> bool {
-    is_function_stopword(lower) || COMMON_ENGLISH_WORDS.contains(&lower)
+    if is_function_stopword(lower) || COMMON_ENGLISH_WORDS.contains(&lower) {
+        return true;
+    }
+    // Lightweight inflection check for regular English plurals, past/participle, and adverbs
+    // (e.g. "builds", "clearly", "attaches", "causing", "randomly", "screenshots") without
+    // ever matching domain/brand names like "cachy", "cachyos", "ryoku", "nixos", or "zustand".
+    if lower.len() >= 5 {
+        if let Some(stem) = lower.strip_suffix("ies") {
+            let y_form = format!("{stem}y");
+            if COMMON_ENGLISH_WORDS.contains(&y_form.as_str()) {
+                return true;
+            }
+        }
+        for suffix in ["ing", "ed", "es", "ly", "er", "s", "d"] {
+            if let Some(stem) = lower.strip_suffix(suffix) {
+                if stem.len() >= 4 && COMMON_ENGLISH_WORDS.contains(&stem) {
+                    return true;
+                }
+                if matches!(suffix, "ing" | "ed" | "er") {
+                    let e_form = format!("{stem}e");
+                    if stem.len() >= 3 && COMMON_ENGLISH_WORDS.contains(&e_form.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn spoken_digit_word_to_char(word: &str) -> Option<&'static str> {
@@ -2456,6 +2507,30 @@ fn voiced_class_key(phon: &str) -> String {
     out
 }
 
+/// True only for strongly branded technical identifiers with interior uppercase,
+/// digits, or embedded tech symbols (e.g. `Tripo3D`, `CachyOS`, `Next.js`, `Neur0map`),
+/// NEVER plain Title Case words like `Mandy`, `Aryan`, `Ticket`, `Builds`, or `Published`.
+fn is_strongly_branded(term: &str) -> bool {
+    let mut has_digit = false;
+    let mut has_interior_upper = false;
+    let mut has_symbol = false;
+    let mut has_lower = false;
+    for (i, ch) in term.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                has_interior_upper = true;
+            }
+        } else if ch.is_ascii_lowercase() {
+            has_lower = true;
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(ch, '.' | '+' | '#' | '_') {
+            has_symbol = true;
+        }
+    }
+    has_digit || has_symbol || (has_interior_upper && has_lower)
+}
+
 fn is_distinctive_term(term: &str) -> bool {
     let mut upper_count = 0usize;
     let mut has_lower = false;
@@ -2560,24 +2635,25 @@ pub fn match_screen_terms_detailed(
     for (idx, tok) in spoken_tokens.iter().enumerate() {
         let w = &tok.clean;
         let lower = w.to_ascii_lowercase();
-        if w.chars().count() < 3
+        let norm = normalize_for_matching(w);
+        if norm.len() < 3
             || is_function_stopword(&lower)
+            || is_function_stopword(&norm)
             || w.chars().all(|c| c.is_ascii_digit())
         {
             continue;
         }
-        let norm = normalize_for_matching(w);
-        if norm.len() >= 3 && seen_probes.insert((norm.clone(), 1)) {
+        if seen_probes.insert((norm.clone(), 1)) {
             let phon = phonetic_key(w);
             let voiced = voiced_class_key(&phon);
             probes.push(SpokenProbe {
                 spoken_orig: w.clone(),
-                norm,
+                norm: norm.clone(),
                 phon,
                 voiced,
                 word_start: idx,
                 word_count: 1,
-                is_common: is_common_english_word(&lower),
+                is_common: is_common_english_word(&lower) || is_common_english_word(&norm),
             });
         }
     }
@@ -2588,7 +2664,13 @@ pub fn match_screen_terms_detailed(
         }
         let l0 = pair[0].clean.to_ascii_lowercase();
         let l1 = pair[1].clean.to_ascii_lowercase();
-        if is_function_stopword(&l0) || is_function_stopword(&l1) {
+        let n0 = normalize_for_matching(&pair[0].clean);
+        let n1 = normalize_for_matching(&pair[1].clean);
+        if is_function_stopword(&l0)
+            || is_function_stopword(&l1)
+            || is_function_stopword(&n0)
+            || is_function_stopword(&n1)
+        {
             continue;
         }
         let orig = format!("{} {}", pair[0].clean, pair[1].clean);
@@ -2603,7 +2685,8 @@ pub fn match_screen_terms_detailed(
                 voiced,
                 word_start: idx,
                 word_count: 2,
-                is_common: false,
+                is_common: (is_common_english_word(&l0) || is_common_english_word(&n0))
+                    && (is_common_english_word(&l1) || is_common_english_word(&n1)),
             });
         }
     }
@@ -2614,9 +2697,15 @@ pub fn match_screen_terms_detailed(
         }
         let l0 = tri[0].clean.to_ascii_lowercase();
         let l2 = tri[2].clean.to_ascii_lowercase();
+        let n0 = normalize_for_matching(&tri[0].clean);
+        let n2 = normalize_for_matching(&tri[2].clean);
         // Allow short connectors like "a" or "of" in the middle (e.g. "sub a base" -> "supabase"),
         // but never start or end a trigram on a pure function stopword.
-        if is_function_stopword(&l0) || is_function_stopword(&l2) {
+        if is_function_stopword(&l0)
+            || is_function_stopword(&l2)
+            || is_function_stopword(&n0)
+            || is_function_stopword(&n2)
+        {
             continue;
         }
         let orig = format!("{} {} {}", tri[0].clean, tri[1].clean, tri[2].clean);
@@ -2817,22 +2906,71 @@ pub fn match_screen_terms_detailed(
         let cand_phon = phonetic_key(&cand.surface);
         let cand_voiced = voiced_class_key(&cand_phon);
         let distinctive = is_distinctive_term(&cand.surface);
+        let strongly_branded = is_strongly_branded(&cand.surface);
         let cand_lower = cand.surface.to_ascii_lowercase();
         let cand_is_common = !cand.is_phrase && is_common_english_word(&cand_lower);
+        let cand_first_voiced = cand_voiced.chars().next();
 
         let mut best: Option<(f64, &SpokenProbe, bool)> = None;
 
         for probe in &probes {
+            // 1. Strict starting-sound agreement: prevents completely unrelated prefixes from
+            // ever matching ("work" vs "QAWork", "reason" vs "personal", "screen thing" vs "Ask anything").
+            if probe.voiced.chars().next() != cand_first_voiced {
+                continue;
+            }
+
+            // 2. Never expand a single spoken word into a 2-word screen phrase unless the
+            // normalized letters are literally identical (prevents "work" -> "QA Work" and
+            // "replaced" -> "release ID").
+            if probe.word_count == 1 && cand.is_phrase && probe.norm != cand_norm {
+                continue;
+            }
+
             let max_len = probe.norm.len().max(cand_norm.len()) as f64;
             let min_len = probe.norm.len().min(cand_norm.len()) as f64;
-            let min_ratio = if probe.word_count >= 3 { 0.48 } else { 0.50 };
+            let exact_3phon = probe.phon == cand_phon && probe.phon.len() >= 3;
+            let min_ratio = if exact_3phon {
+                0.55
+            } else if probe.word_count == 1 {
+                0.70
+            } else {
+                0.62
+            };
             if min_len / max_len < min_ratio {
                 continue;
             }
 
+            // 3. Protect common everyday spoken English words ("work", "around", "meant", "take",
+            // "also", "reason", "build", "published", "workflow", "clearly", "replaced"):
+            // NEVER match a common spoken unigram to a random screen word — ONLY allow an exact
+            // normalized casing upgrade or a near-identical strongly branded identifier (e.g. "tripod" -> "Tripo3D").
+            if probe.word_count == 1 && probe.is_common {
+                if probe.norm == cand_norm {
+                    if !strongly_branded || probe.spoken_orig == cand.surface {
+                        continue;
+                    }
+                } else {
+                    if !strongly_branded {
+                        continue;
+                    }
+                    let jw_guard = strsim::jaro_winkler(&probe.norm, &cand_norm);
+                    let lev_guard = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
+                    if jw_guard < 0.90 || lev_guard < 0.70 {
+                        continue;
+                    }
+                }
+            }
+
             // Skip plain identical words that don't need any casing/spelling rescue.
             let base_score = if probe.norm == cand_norm {
-                if distinctive && probe.spoken_orig != cand.surface {
+                if strongly_branded && probe.spoken_orig != cand.surface {
+                    1.0
+                } else if distinctive
+                    && !cand_is_common
+                    && !probe.is_common
+                    && probe.spoken_orig != cand.surface
+                {
                     1.0
                 } else if cand.is_phrase && !probe.spoken_orig.eq_ignore_ascii_case(&cand.surface) {
                     0.98
@@ -2858,16 +2996,16 @@ pub fn match_screen_terms_detailed(
                     0.0
                 };
 
-                // Exact or near-exact phonetic consonant-skeleton match (handles "cash os" <->
-                // "cachy os"/"cachyos", "jama three" <-> "Gemma 3", "roku" <-> "ryoku",
-                // "nick sauce" <-> "nixos", "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl",
-                // "zoo stand" <-> "zustand").
+                // Exact phonetic consonant-skeleton match (handles "cash os" <-> "cachy os"/"cachyos",
+                // "jama three" <-> "Gemma 3", "roku" <-> "ryoku", "nick sauce" <-> "nixos",
+                // "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl", "zoo stand" <-> "zustand",
+                // "Mindy" <-> "Mandy").
                 let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
                     let exact_phon_ok = if probe.phon == cand_phon {
                         if probe.phon.len() >= 3 {
-                            jw >= 0.60 || lev >= 0.40
+                            jw >= 0.62 || lev >= 0.45
                         } else if probe.phon.len() == 2 {
-                            jw >= 0.68 || lev >= 0.45
+                            jw >= 0.78 && lev >= 0.60
                         } else {
                             false
                         }
@@ -2876,46 +3014,53 @@ pub fn match_screen_terms_detailed(
                     };
                     if exact_phon_ok {
                         0.94
-                    } else {
+                    } else if probe.word_count == 1 && !cand.is_phrase {
+                        // Fuzzy phonetic similarity ONLY for single non-common words (never
+                        // for multi-word probes, preventing "screen thing" -> "Ask anything").
                         let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
                         let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
-                        if p_jw >= 0.85 && p_lev >= 0.65 && jw >= 0.72 {
-                            0.87
+                        if p_jw >= 0.88 && p_lev >= 0.75 && jw >= 0.82 && lev >= 0.65 {
+                            0.88
                         } else {
                             0.0
                         }
+                    } else {
+                        0.0
                     }
                 } else {
                     0.0
                 };
 
                 // Voiced/unvoiced consonant twin match (handles "wire card" <-> "wireguard",
-                // "curb bros" <-> "kerberos", "sub a base" <-> "supabase").
+                // "curb bros" <-> "kerberos", "sub a base" <-> "supabase") with tight edit floor.
                 let voiced_score = if probe.phon.len() >= 3
                     && !cand_voiced.is_empty()
                     && probe.voiced == cand_voiced
-                    && (jw >= 0.74 || lev >= 0.55)
+                    && jw >= 0.82
+                    && lev >= 0.65
                 {
-                    0.90
+                    0.91
                 } else {
                     0.0
                 };
 
-                // Soundex agreement backed by edit similarity.
+                // Soundex agreement backed by strong edit similarity (non-common unigrams only).
                 let soundex_boost = if probe.word_count == 1
+                    && !probe.is_common
                     && !cand.is_phrase
                     && cand_alpha.len() >= 4
                     && natural::phonetics::soundex(&probe.norm, &cand_alpha)
-                    && jw >= 0.74
+                    && jw >= 0.82
+                    && lev >= 0.65
                 {
                     0.88
                 } else {
                     0.0
                 };
 
-                let lexical = if jw >= 0.84 && lev >= 0.60 {
+                let lexical = if jw >= 0.88 && lev >= 0.70 {
                     jw * 0.6 + lev * 0.4
-                } else if alpha_jw >= 0.88 && (distinctive || !cand_is_common) {
+                } else if alpha_jw >= 0.90 && strongly_branded && lev >= 0.65 {
                     alpha_jw * 0.90
                 } else {
                     0.0
@@ -2943,33 +3088,25 @@ pub fn match_screen_terms_detailed(
             if probe.word_count >= 2 {
                 total += 0.03;
             }
-            // Slight preference when candidate word count matches spoken phrase structure
-            // (e.g. "Cash OS" -> "cachy os" when both "cachy os" and "cachyos" are on screen).
             let cand_words = cand.surface.split_whitespace().count();
             if cand_words == probe.word_count {
                 total += 0.01;
             }
 
-            let threshold =
-                if distinctive || cand.in_active || cand.count >= 2 || probe.word_count >= 2 {
-                    0.83
-                } else {
-                    0.87
-                };
-
-            // Extra caution when a common everyday spoken unigram tries to match a plain
-            // background word: require strong base similarity.
-            if probe.word_count == 1 && probe.is_common && !distinctive && base_score < 0.86 {
-                continue;
-            }
+            let threshold = if distinctive || cand.in_active || cand.count >= 2 {
+                0.88
+            } else {
+                0.92
+            };
 
             if total >= threshold {
+                // Only mark `auto_replace` for strictly unambiguous rescues (never common spoken unigrams).
                 let auto_replace = !cand_is_common
-                    && base_score >= 0.85
-                    && total >= 0.91
+                    && base_score >= 0.87
+                    && total >= 0.93
                     && (probe.word_count >= 2
                         || !probe.is_common
-                        || (distinctive && cand.in_active));
+                        || (strongly_branded && cand.in_active));
 
                 if best.is_none_or(|(s, _, _)| total > s) {
                     best = Some((total, probe, auto_replace));
@@ -5779,8 +5916,76 @@ Reviewer: Kaelith Vance
         };
         let msg = format_user_message_with_context("I opened tripod and jama three", Some(&ctx));
         assert!(msg.contains("On-screen terms matching spoken words"));
-        assert!(msg.contains("-> \"Tripo3D\""));
+        assert!(msg.contains("Tripo3D (heard as \"tripod\")"));
         assert!(msg.contains("Gemma 3"));
+    }
+
+    #[test]
+    fn never_corrupts_everyday_english_speech_with_noisy_ide_sidebar_terms() {
+        // Real T3 Code UI screen text that previously caused false positives in Rows 284-288.
+        let ide_ocr = "\
+personal-work QAWork ltsi Handy portfolio ppp-killer
+Ask anything...
+Published Possible Builds latest Neon High release ID Aryan Mandy All
+Workload Ticket Repositories GitHub GH Actions screenshots queue clears Let
+";
+        let ctx = ContextCapture {
+            app_name: "T3 Code (Nightly).exe".into(),
+            window_title: "T3 Code".into(),
+            active_screen_text: Some(ide_ocr.to_string()),
+            full_screen_text: Some(ide_ocr.to_string()),
+            ..Default::default()
+        };
+
+        // Row 288: "Mindy" SHOULD match "Mandy", and "QA work" SHOULD match "QAWork",
+        // while "work", "Also", "screen thing", and "it's" MUST NOT be corrupted!
+        let row_288 = "I think due to the last step, Mindy is completely broken. Also, I think the screen thing has become a bit too strong. I say work, but it attaches it as QA work. With it, it's also writing its own thoughts.";
+        let m288 = match_screen_terms_for_context(row_288, Some(&ctx));
+        assert!(
+            m288.iter()
+                .any(|m| m.spoken == "Mindy" && m.screen_term == "Mandy"),
+            "expected Mindy -> Mandy, got {:?}",
+            m288
+        );
+        for forbidden in ["QAWork", "ltsi", "Ask anything", "All"] {
+            assert!(
+                !m288.iter().any(|m| {
+                    m.screen_term == forbidden && !m.spoken.eq_ignore_ascii_case("QA work")
+                }),
+                "must NOT falsely match {forbidden} in row 288, got {:?}",
+                m288
+            );
+        }
+
+        // Row 285: "reason" must NOT match "personal-work" / "personal"!
+        let row_285 = "What is the reason why is it causing this to fail? It did not fail before.";
+        let m285 = match_screen_terms_for_context(row_285, Some(&ctx));
+        assert!(
+            m285.is_empty(),
+            "expected zero OCR matches for plain English row 285, got {:?}",
+            m285
+        );
+
+        // Row 284: "workflow", "take", "repositories", "work" must NOT match Workload/Ticket/QAWork!
+        let row_284 = "Can you let me know where can I use Google Colab in my workflow? If not as a replacement for GitHub actions, then you can take a look at my repositories and let me know where can I utilize Google Colab for the work that I do.";
+        let m284 = match_screen_terms_for_context(row_284, Some(&ctx));
+        assert!(
+            !m284.iter().any(|m| matches!(
+                m.screen_term.as_str(),
+                "QAWork" | "Workload" | "Ticket" | "Repositories"
+            )),
+            "must NOT corrupt workflow/take/repositories/work in row 284, got {:?}",
+            m284
+        );
+
+        // Row 287: "published", "it's", "clearly", "work", "build", "possible", "around", "meant", "replaced"
+        let row_287 = "Okay, so now that it has been published, I want to say something that I think it's a bit too aggressive. Even the words I speak clearly are overlaid. If I say work, what we should really build is possible around what they actually meant when replaced.";
+        let m287 = match_screen_terms_for_context(row_287, Some(&ctx));
+        assert!(
+            m287.is_empty(),
+            "expected zero OCR matches for plain English row 287, got {:?}",
+            m287
+        );
     }
 
     #[test]
