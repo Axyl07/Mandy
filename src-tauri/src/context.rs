@@ -2630,6 +2630,7 @@ pub fn match_screen_terms_detailed(
         word_start: usize,
         word_count: usize,
         is_common: bool,
+        edges_common: bool,
     }
 
     let mut probes: Vec<SpokenProbe> = Vec::new();
@@ -2649,6 +2650,7 @@ pub fn match_screen_terms_detailed(
         if seen_probes.insert((norm.clone(), 1)) {
             let phon = phonetic_key(w);
             let voiced = voiced_class_key(&phon);
+            let is_common = is_common_english_word(&lower) || is_common_english_word(&norm);
             probes.push(SpokenProbe {
                 spoken_orig: w.clone(),
                 norm: norm.clone(),
@@ -2656,7 +2658,8 @@ pub fn match_screen_terms_detailed(
                 voiced,
                 word_start: idx,
                 word_count: 1,
-                is_common: is_common_english_word(&lower) || is_common_english_word(&norm),
+                is_common,
+                edges_common: is_common,
             });
         }
     }
@@ -2681,6 +2684,8 @@ pub fn match_screen_terms_detailed(
         if norm.len() >= 4 && seen_probes.insert((norm.clone(), 2)) {
             let phon = phonetic_key(&orig);
             let voiced = voiced_class_key(&phon);
+            let c0 = is_common_english_word(&l0) || is_common_english_word(&n0);
+            let c1 = is_common_english_word(&l1) || is_common_english_word(&n1);
             probes.push(SpokenProbe {
                 spoken_orig: orig,
                 norm,
@@ -2688,8 +2693,8 @@ pub fn match_screen_terms_detailed(
                 voiced,
                 word_start: idx,
                 word_count: 2,
-                is_common: (is_common_english_word(&l0) || is_common_english_word(&n0))
-                    && (is_common_english_word(&l1) || is_common_english_word(&n1)),
+                is_common: c0 && c1,
+                edges_common: c0 || c1,
             });
         }
     }
@@ -2721,9 +2726,9 @@ pub fn match_screen_terms_detailed(
             let voiced = voiced_class_key(&phon);
             let l1 = tri[1].clean.to_ascii_lowercase();
             let n1 = normalize_for_matching(&tri[1].clean);
-            let all_common = (is_common_english_word(&l0) || is_common_english_word(&n0))
-                && (is_common_english_word(&l1) || is_common_english_word(&n1))
-                && (is_common_english_word(&l2) || is_common_english_word(&n2));
+            let c0 = is_common_english_word(&l0) || is_common_english_word(&n0);
+            let c1 = is_common_english_word(&l1) || is_common_english_word(&n1);
+            let c2 = is_common_english_word(&l2) || is_common_english_word(&n2);
             probes.push(SpokenProbe {
                 spoken_orig: orig,
                 norm,
@@ -2731,7 +2736,8 @@ pub fn match_screen_terms_detailed(
                 voiced,
                 word_start: idx,
                 word_count: 3,
-                is_common: all_common,
+                is_common: c0 && c1 && c2,
+                edges_common: c0 || c2,
             });
         }
     }
@@ -3021,7 +3027,9 @@ pub fn match_screen_terms_detailed(
                         false
                     };
                     if exact_phon_ok {
-                        0.94
+                        // Scale slightly by Levenshtein similarity so a tighter span like
+                        // "Santoni 3js" (lev=0.91) beats a looser span like "says Santoni 3js" (lev=0.67).
+                        0.90 + 0.08 * lev
                     } else if !probe.is_common && !cand.is_phrase {
                         // High-precision fuzzy phonetic match for non-common spoken words or
                         // multi-word splits targeting a single compound/branch/brand token
@@ -3073,7 +3081,7 @@ pub fn match_screen_terms_detailed(
                     0.0
                 };
 
-                let lexical = if jw >= 0.88 && lev >= 0.70 {
+                let lexical = if jw >= 0.88 && lev >= 0.70 && !(cand.is_phrase && probe.is_common) {
                     jw * 0.6 + lev * 0.4
                 } else if alpha_jw >= 0.90 && strongly_branded && lev >= 0.65 {
                     alpha_jw * 0.90
@@ -3100,12 +3108,13 @@ pub fn match_screen_terms_detailed(
             } else if cand.count >= 2 {
                 total += 0.03;
             }
-            if probe.word_count >= 3 && distinctive && !cand.is_phrase {
-                // Prefer matching a full 3-word spoken split against a single distinctive
-                // compound/branch token (e.g. "Sentry oni 3GS" -> "santioni-threejs") over
-                // splitting it into separate sub-token matches ("santioni" + "threejs").
+            if probe.word_count >= 3 && !probe.edges_common && distinctive && !cand.is_phrase {
+                // Prefer matching a full 3-word non-common spoken split against a single
+                // distinctive compound/branch token (e.g. "Sentry oni 3GS" -> "santioni-threejs")
+                // without letting a trigram starting/ending with a common verb ("says Santoni 3js")
+                // swallow the verb.
                 total += 0.07;
-            } else if probe.word_count >= 2 {
+            } else if probe.word_count >= 2 && !(probe.word_count >= 3 && probe.edges_common) {
                 total += 0.03;
             }
             let cand_words = cand.surface.split_whitespace().count();
