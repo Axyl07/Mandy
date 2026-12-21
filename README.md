@@ -248,7 +248,7 @@ $env:HANDY_KEEP_VULKAN_IMPLICIT_LAYERS = "1"
 Release artifacts can be verified against the public key in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) under `plugins.updater.pubkey` using `minisign`:
 
 ```bash
-ARTIFACT="Mandy_0.12.0_amd64.AppImage"
+ARTIFACT="Mandy_0.12.1_amd64.AppImage"
 
 python3 - "$ARTIFACT" <<'PY'
 import base64, pathlib, sys
