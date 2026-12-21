@@ -3095,7 +3095,12 @@ pub fn match_screen_terms_detailed(
             } else if cand.count >= 2 {
                 total += 0.03;
             }
-            if probe.word_count >= 2 {
+            if probe.word_count >= 3 && distinctive && !cand.is_phrase {
+                // Prefer matching a full 3-word spoken split against a single distinctive
+                // compound/branch token (e.g. "Sentry oni 3GS" -> "santioni-threejs") over
+                // splitting it into separate sub-token matches ("santioni" + "threejs").
+                total += 0.07;
+            } else if probe.word_count >= 2 {
                 total += 0.03;
             }
             let cand_words = cand.surface.split_whitespace().count();
