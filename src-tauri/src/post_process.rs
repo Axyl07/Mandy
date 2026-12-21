@@ -738,11 +738,13 @@ async fn run_stage2_with_continuation(
         protect_voice_snippets(request.raw_transcript, &settings.voice_snippets);
 
     // StyleMode::Raw bypasses LLM completely (instant, 0 GPU/cloud usage) while still
-    // applying dictionary mappings, snippets, and number formatting.
+    // applying dictionary mappings, unambiguous on-screen term rescue, snippets, and formatting.
     if settings.style_mode == StyleMode::Raw {
         let mapped =
             apply_dictionary_mappings_fallback(&snippet_safe_input, request.dictionary_mappings);
-        let restored = restore_voice_snippets(&mapped, &snippet_tokens, &settings.voice_snippets);
+        let screen_rescued = context::apply_screen_term_replacements(&mapped, request.context);
+        let restored =
+            restore_voice_snippets(&screen_rescued, &snippet_tokens, &settings.voice_snippets);
         return PostProcessOutcome::Done(restored);
     }
 
@@ -909,11 +911,18 @@ async fn run_stage2_with_continuation(
     };
 
     // Deterministic safety net: ensure explicit spoken -> written dictionary mappings,
-    // protected snippets, and unambiguous numeric/multiplier forms always land cleanly.
+    // high-confidence on-screen OCR term rescues, protected snippets, and unambiguous
+    // numeric/multiplier forms always land cleanly (even if a small 4B model missed one).
+    let apply_screen_rescue = wake_instruction.is_none() && selected_text.is_none();
     match outcome {
         PostProcessOutcome::Done(text) => {
             let mapped = apply_dictionary_mappings_fallback(&text, request.dictionary_mappings);
-            let normalized = normalize_spoken_numbers_and_multipliers(&mapped);
+            let rescued = if apply_screen_rescue {
+                context::apply_screen_term_replacements(&mapped, request.context)
+            } else {
+                mapped
+            };
+            let normalized = normalize_spoken_numbers_and_multipliers(&rescued);
             let restored =
                 restore_voice_snippets(&normalized, &snippet_tokens, &settings.voice_snippets);
             PostProcessOutcome::Done(restored)
@@ -936,6 +945,7 @@ struct SpeculativeState {
     cleaned_raw_len: usize,
     cleaned_raw_prefix: String,
     cleaned_output: String,
+    cleaned_with_context: bool,
     latest_raw_committed: String,
     context_store: Option<Arc<context::SessionContextStore>>,
 }
@@ -962,6 +972,7 @@ impl SpeculativeCleaner {
         st.cleaned_raw_len = 0;
         st.cleaned_raw_prefix.clear();
         st.cleaned_output.clear();
+        st.cleaned_with_context = true;
         st.latest_raw_committed.clear();
         st.context_store = Some(context_store);
     }
@@ -973,6 +984,7 @@ impl SpeculativeCleaner {
         st.cleaned_raw_len = 0;
         st.cleaned_raw_prefix.clear();
         st.cleaned_output.clear();
+        st.cleaned_with_context = true;
         st.latest_raw_committed.clear();
     }
 
@@ -1073,6 +1085,7 @@ impl SpeculativeCleaner {
                             join_cleaned_segments(&st.cleaned_output, &cleaned_chunk);
                         st.cleaned_raw_len = new_raw_end;
                         st.cleaned_raw_prefix = new_raw_prefix;
+                        st.cleaned_with_context &= ctx.is_some();
                         if st.latest_raw_committed.len() > st.cleaned_raw_len {
                             Some(st.latest_raw_committed.clone())
                         } else {
@@ -1145,12 +1158,16 @@ impl SpeculativeCleaner {
             }
         }
 
-        let (cleaned_raw_prefix, cleaned_output) = {
+        let (cleaned_raw_prefix, cleaned_output, cleaned_with_context) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.session_id == session_id {
-                (st.cleaned_raw_prefix.clone(), st.cleaned_output.clone())
+                (
+                    st.cleaned_raw_prefix.clone(),
+                    st.cleaned_output.clone(),
+                    st.cleaned_with_context,
+                )
             } else {
-                (String::new(), String::new())
+                (String::new(), String::new(), false)
             }
         };
 
@@ -1159,7 +1176,14 @@ impl SpeculativeCleaner {
             || (settings.context.wake_command_enabled
                 && parse_wake_command(request.raw_transcript, &settings.context.command_wake_word)
                     .is_some());
-        if !in_command_mode && !cleaned_raw_prefix.is_empty() && !cleaned_output.is_empty() {
+        let missed_prefix_screen_terms = !cleaned_with_context
+            && !cleaned_raw_prefix.is_empty()
+            && context::has_matching_screen_terms(&cleaned_raw_prefix, request.context);
+        if !in_command_mode
+            && !missed_prefix_screen_terms
+            && !cleaned_raw_prefix.is_empty()
+            && !cleaned_output.is_empty()
+        {
             if let Some(tail_raw) =
                 match_cleaned_prefix(request.raw_transcript, &cleaned_raw_prefix)
             {
@@ -1170,8 +1194,10 @@ impl SpeculativeCleaner {
                             &cleaned_output,
                             request.dictionary_mappings,
                         );
+                        let rescued =
+                            context::apply_screen_term_replacements(&mapped, request.context);
                         return PostProcessOutcome::Done(normalize_spoken_numbers_and_multipliers(
-                            &mapped,
+                            &rescued,
                         ));
                     }
 
@@ -1197,7 +1223,9 @@ impl SpeculativeCleaner {
                     .await
                     {
                         let combined = join_cleaned_segments(&cleaned_output, &cleaned_tail);
-                        return PostProcessOutcome::Done(combined);
+                        let rescued =
+                            context::apply_screen_term_replacements(&combined, request.context);
+                        return PostProcessOutcome::Done(rescued);
                     }
                 } else {
                     debug!(

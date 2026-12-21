@@ -20,13 +20,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const MAX_SCREEN_CONTEXT_CHARS: usize = 900;
-const MAX_FULL_SCREEN_TEXT_CHARS: usize = 16_000;
-const MAX_MATCHED_SCREEN_TERMS: usize = 12;
+const MAX_SCREEN_CONTEXT_CHARS: usize = 1200;
+const MAX_FULL_SCREEN_TEXT_CHARS: usize = 48_000;
+const MAX_MATCHED_SCREEN_TERMS: usize = 20;
+const MAX_SCREEN_CANDIDATES: usize = 12_000;
 const MAX_SELECTED_TEXT_CHARS: usize = 4000;
 const MAX_WINDOW_TITLE_CHARS: usize = 160;
 #[cfg(windows)]
-const OCR_MAX_WIDTH: i32 = 1600;
+const OCR_MAX_WIDTH: i32 = 2560;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const A11Y_BUDGET_MS: u64 = 120;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -118,6 +119,12 @@ pub struct ContextCapture {
     pub redacted_for_privacy: bool,
     /// True when the active app is a terminal emulator (blocks synthetic Ctrl+C).
     pub is_terminal: bool,
+    /// Ephemeral, memory-only text extracted specifically from the active foreground window
+    /// (UIA + active window title + active-window OCR lines), prioritized ahead of background windows.
+    /// Never serialized across IPC or persisted to disk.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub active_screen_text: Option<String>,
     /// Ephemeral, memory-only full display text (full-screen OCR + visible window titles + UIA)
     /// used strictly for post-ASR phonetic/fuzzy term matching against the spoken transcript.
     /// Never serialized across IPC or persisted to disk.
@@ -612,34 +619,157 @@ pub fn format_user_message_with_context(
     format_user_message_with_context_and_continuation(raw_transcript, context, None)
 }
 
-/// Returns true if any visible on-screen term phonetically/fuzzily matches
-/// words in `raw_transcript` — used by the short-utterance fast-path so we never
-/// skip Stage-2 LLM when an on-screen proper noun (e.g. "Tripo3D") should be rescued.
-pub fn has_matching_screen_terms(raw_transcript: &str, context: Option<&ContextCapture>) -> bool {
+/// Structured match pairing a spoken word/phrase from the raw ASR transcript to its
+/// exact on-screen spelling (from OCR, visible window titles, or accessibility text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenTermMatch {
+    /// Original spoken word or 2-3 word slice from `raw_transcript` (e.g. `"Cash OS"`, `"tripod"`).
+    pub spoken: String,
+    /// Exact on-screen spelling (e.g. `"cachy os"`, `"cachyos"`, `"Tripo3D"`, `"Gemma 3"`).
+    pub screen_term: String,
+    /// Composite phonetic/lexical + active-window + frequency score.
+    pub score: f64,
+    /// Safe to auto-replace deterministically if the LLM leaves `spoken` unchanged or
+    /// when Stage-2 post-processing is disabled/unavailable.
+    pub auto_replace: bool,
+    /// Whether this term was observed inside the active foreground window.
+    pub in_active_window: bool,
+}
+
+/// Extract detailed `(spoken -> on-screen term)` matches from a [`ContextCapture`].
+pub fn match_screen_terms_for_context(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+) -> Vec<ScreenTermMatch> {
     let Some(ctx) = context else {
-        return false;
+        return Vec::new();
     };
     if ctx.redacted_for_privacy {
-        return false;
+        return Vec::new();
     }
-    let mut corpus_parts: Vec<&str> = Vec::new();
+    let mut active_parts: Vec<&str> = Vec::new();
     if !ctx.window_title.trim().is_empty() {
-        corpus_parts.push(ctx.window_title.trim());
+        active_parts.push(ctx.window_title.trim());
     }
     if let Some(ref s) = ctx.screen_context {
         if !s.trim().is_empty() {
-            corpus_parts.push(s.trim());
+            active_parts.push(s.trim());
         }
     }
-    if let Some(ref full) = ctx.full_screen_text {
-        if !full.trim().is_empty() {
-            corpus_parts.push(full.trim());
+    if let Some(ref active) = ctx.active_screen_text {
+        if !active.trim().is_empty() {
+            active_parts.push(active.trim());
         }
     }
-    if corpus_parts.is_empty() {
-        return false;
+    let active_corpus = active_parts.join("\n");
+    let full_corpus = ctx.full_screen_text.as_deref().unwrap_or("");
+    if active_corpus.is_empty() && full_corpus.is_empty() {
+        return Vec::new();
     }
-    !match_screen_terms_for_transcript(raw_transcript, &corpus_parts.join("\n")).is_empty()
+    match_screen_terms_detailed(raw_transcript, &active_corpus, full_corpus)
+}
+
+/// Returns true if any visible on-screen term phonetically/fuzzily matches
+/// words in `raw_transcript` — used by the short-utterance fast-path so we never
+/// skip Stage-2 LLM when an on-screen term (e.g. "Tripo3D", "cachyos") should be rescued.
+pub fn has_matching_screen_terms(raw_transcript: &str, context: Option<&ContextCapture>) -> bool {
+    !match_screen_terms_for_context(raw_transcript, context).is_empty()
+}
+
+/// Deterministically replace unambiguous, high-confidence misheard spoken phrases
+/// (marked `auto_replace = true`) that still remain in `text` with their exact
+/// on-screen spellings. Safe as both a Stage-2 post-pass and a no-LLM rescue.
+pub fn apply_screen_term_replacements(text: &str, context: Option<&ContextCapture>) -> String {
+    let matches = match_screen_terms_for_context(text, context);
+    apply_screen_term_matches(text, &matches)
+}
+
+/// Apply a pre-computed slice of [`ScreenTermMatch`]es (using only `auto_replace == true`
+/// entries) to `text` with whole-word boundaries and sentence-start casing preservation.
+pub fn apply_screen_term_matches(text: &str, matches: &[ScreenTermMatch]) -> String {
+    let mut auto_matches: Vec<&ScreenTermMatch> =
+        matches.iter().filter(|m| m.auto_replace).collect();
+    if auto_matches.is_empty() {
+        return text.to_string();
+    }
+    // Apply longest spoken spans first so multi-word phrases ("Cash OS") win before unigrams.
+    auto_matches.sort_by(|a, b| {
+        b.spoken.len().cmp(&a.spoken.len()).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let mut out = text.to_string();
+    for m in auto_matches {
+        let spoken = m.spoken.trim();
+        let replacement = m.screen_term.trim();
+        if spoken.is_empty()
+            || replacement.is_empty()
+            || spoken.eq_ignore_ascii_case(replacement) && !is_distinctive_term(replacement)
+        {
+            continue;
+        }
+
+        // Build a flexible whitespace-tolerant whole-word regex for the spoken span.
+        let parts: Vec<String> = spoken.split_whitespace().map(regex::escape).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let body = parts.join(r"\s+");
+        let starts_word = spoken
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        let ends_word = spoken
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        let pattern = format!(
+            "(?i){}{}{}",
+            if starts_word { r"\b" } else { "" },
+            body,
+            if ends_word { r"\b" } else { "" }
+        );
+        let Ok(re) = regex::Regex::new(&pattern) else {
+            continue;
+        };
+
+        let distinctive_repl = is_distinctive_term(replacement);
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut last_end = 0usize;
+        let mut changed = false;
+
+        for mat in re.find_iter(&out) {
+            rebuilt.push_str(&out[last_end..mat.start()]);
+            let prefix = out[..mat.start()].trim_end();
+            let at_sentence_start = prefix.is_empty() || prefix.ends_with(['.', '!', '?', '\n']);
+            let matched_starts_upper = mat
+                .as_str()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_uppercase());
+
+            if !distinctive_repl && at_sentence_start && matched_starts_upper {
+                let mut chars = replacement.chars();
+                if let Some(first) = chars.next() {
+                    rebuilt.push_str(&first.to_uppercase().to_string());
+                    rebuilt.push_str(chars.as_str());
+                }
+            } else {
+                rebuilt.push_str(replacement);
+            }
+            last_end = mat.end();
+            changed = true;
+        }
+
+        if changed {
+            rebuilt.push_str(&out[last_end..]);
+            out = rebuilt;
+        }
+    }
+    out
 }
 
 /// Same as [`format_user_message_with_context`], with an optional read-only
@@ -702,34 +832,20 @@ pub fn format_user_message_with_context_and_style(
                 }
             }
 
-            // Build combined on-screen corpus (full-display OCR + visible titles + UIA snippet)
-            // and surface exact on-screen terms that phonetically/fuzzily match spoken words!
-            let mut corpus_parts: Vec<&str> = Vec::new();
-            if !ctx.window_title.trim().is_empty() {
-                corpus_parts.push(ctx.window_title.trim());
-            }
-            if let Some(ref s) = ctx.screen_context {
-                if !s.trim().is_empty() {
-                    corpus_parts.push(s.trim());
-                }
-            }
-            if let Some(ref full) = ctx.full_screen_text {
-                if !full.trim().is_empty() {
-                    corpus_parts.push(full.trim());
-                }
-            }
-            let combined_corpus = corpus_parts.join("\n");
-            let matched_terms = if !combined_corpus.is_empty() {
-                match_screen_terms_for_transcript(raw_transcript, &combined_corpus)
-            } else {
-                Vec::new()
-            };
+            let detailed_matches = match_screen_terms_for_context(raw_transcript, Some(ctx));
+            let matched_terms: Vec<String> = detailed_matches
+                .iter()
+                .map(|m| m.screen_term.clone())
+                .collect();
 
-            if !matched_terms.is_empty() {
-                lines.push(format!(
-                    "On-screen terms matching spoken words (strongly prefer these exact spellings when phonetically similar): {}",
-                    matched_terms.join(", ")
-                ));
+            if !detailed_matches.is_empty() {
+                let mut block = String::from(
+                    "On-screen terms matching spoken words (the user is looking at these exact spellings on screen; replace each misheard spoken word/phrase with the exact on-screen term):",
+                );
+                for m in &detailed_matches {
+                    block.push_str(&format!("\n- \"{}\" -> \"{}\"", m.spoken, m.screen_term));
+                }
+                lines.push(block);
             }
 
             if let Some(snippet) = select_relevant_screen_snippet(
@@ -821,45 +937,1474 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "that", "this", "with", "from", "have", "just", "like", "what", "when",
-    "where", "which", "while", "would", "could", "should", "about", "there", "their", "they",
-    "them", "then", "than", "into", "onto", "over", "under", "also", "very", "really", "actually",
-    "here", "said", "wrote", "screen", "window", "open", "your", "youre", "been", "being", "were",
-    "was", "are", "not", "but", "all", "any", "can", "did", "does", "done", "had", "has", "her",
-    "him", "his", "how", "its", "may", "now", "off", "one", "two", "our", "out", "own", "put",
-    "say", "see", "she", "too", "use", "way", "who", "why", "will", "yes", "yet", "you", "more",
-    "most", "much", "make", "made", "some", "such", "only", "same", "well", "even", "back", "good",
-    "want", "know", "think", "look", "work", "time", "file", "edit", "view", "help", "menu",
-    "close", "cancel", "save", "copy", "paste", "click", "button", "settings", "search",
+/// Pure function/glue words that should never start or end a multi-word spoken probe
+/// (prevents bigrams like "with cash" or "the tripod" from eating prepositions/articles).
+const FUNCTION_STOPWORDS: &[&str] = &[
+    "a", "an", "am", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "hers", "him", "his",
+    "how", "i", "if", "im", "in", "into", "is", "it", "its", "just", "me", "might", "my", "no",
+    "nor", "not", "of", "off", "on", "onto", "or", "our", "ours", "out", "over", "she", "should",
+    "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "then", "there",
+    "these", "they", "this", "those", "through", "to", "too", "under", "until", "up", "us", "very",
+    "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "whose", "why",
+    "will", "with", "would", "yet", "you", "your", "yours", "youre", "ive", "dont", "cant", "wont",
+    "isnt", "arent", "wasnt", "werent", "didnt", "doesnt", "hadnt", "hasnt", "havent",
 ];
 
-fn is_stopword(lower: &str) -> bool {
-    STOPWORDS.contains(&lower)
+/// High-frequency everyday English words & common UI chrome words.
+/// Plain lowercase screen occurrences of these words are skipped as standalone rescue targets
+/// (so e.g. on-screen "break" never falsely overwrites spoken "broke"), while rare/domain/
+/// proper/chat words ("cachy", "cachyos", "ryoku", "nixos", "wireguard", "zustand", "Tripo3D")
+/// are indexed even when written completely lowercase!
+const COMMON_ENGLISH_WORDS: &[&str] = &[
+    "about",
+    "above",
+    "accept",
+    "access",
+    "account",
+    "across",
+    "action",
+    "active",
+    "actual",
+    "actually",
+    "added",
+    "adding",
+    "address",
+    "admin",
+    "after",
+    "again",
+    "against",
+    "agree",
+    "ahead",
+    "alert",
+    "allow",
+    "almost",
+    "alone",
+    "along",
+    "already",
+    "also",
+    "always",
+    "among",
+    "amount",
+    "another",
+    "answer",
+    "anyone",
+    "anything",
+    "anyway",
+    "appear",
+    "apply",
+    "around",
+    "asked",
+    "asking",
+    "attach",
+    "audio",
+    "auto",
+    "automatically",
+    "available",
+    "avoid",
+    "away",
+    "awesome",
+    "back",
+    "background",
+    "bad",
+    "balance",
+    "based",
+    "basic",
+    "basically",
+    "because",
+    "become",
+    "before",
+    "begin",
+    "behind",
+    "believe",
+    "below",
+    "best",
+    "better",
+    "between",
+    "big",
+    "bigger",
+    "biggest",
+    "bit",
+    "black",
+    "blank",
+    "block",
+    "blue",
+    "board",
+    "body",
+    "book",
+    "both",
+    "bottom",
+    "box",
+    "break",
+    "breaking",
+    "breaks",
+    "brief",
+    "bring",
+    "broke",
+    "broken",
+    "browser",
+    "build",
+    "building",
+    "built",
+    "button",
+    "buttons",
+    "buy",
+    "call",
+    "called",
+    "calling",
+    "came",
+    "cancel",
+    "cannot",
+    "card",
+    "care",
+    "case",
+    "cash",
+    "catch",
+    "cause",
+    "center",
+    "certain",
+    "chance",
+    "change",
+    "changed",
+    "changes",
+    "changing",
+    "channel",
+    "channels",
+    "chat",
+    "check",
+    "checked",
+    "checking",
+    "choice",
+    "choose",
+    "class",
+    "clean",
+    "clear",
+    "click",
+    "clicked",
+    "client",
+    "close",
+    "closed",
+    "closing",
+    "cloud",
+    "code",
+    "coding",
+    "color",
+    "colors",
+    "come",
+    "comes",
+    "coming",
+    "command",
+    "comment",
+    "comments",
+    "common",
+    "company",
+    "compare",
+    "complete",
+    "computer",
+    "config",
+    "confirm",
+    "connect",
+    "consider",
+    "contact",
+    "content",
+    "continue",
+    "control",
+    "cool",
+    "copy",
+    "correct",
+    "cost",
+    "count",
+    "couple",
+    "course",
+    "cover",
+    "crash",
+    "create",
+    "created",
+    "creating",
+    "credit",
+    "current",
+    "currently",
+    "custom",
+    "cut",
+    "daily",
+    "dark",
+    "data",
+    "date",
+    "day",
+    "days",
+    "dead",
+    "deal",
+    "debug",
+    "decide",
+    "default",
+    "definitely",
+    "delete",
+    "deleted",
+    "demo",
+    "depend",
+    "depends",
+    "deploy",
+    "describe",
+    "design",
+    "desktop",
+    "detail",
+    "details",
+    "device",
+    "different",
+    "direct",
+    "disable",
+    "disabled",
+    "display",
+    "docs",
+    "doing",
+    "done",
+    "door",
+    "double",
+    "down",
+    "download",
+    "draft",
+    "drag",
+    "draw",
+    "drive",
+    "driver",
+    "drop",
+    "due",
+    "during",
+    "each",
+    "earlier",
+    "early",
+    "easier",
+    "easily",
+    "easy",
+    "edit",
+    "edited",
+    "editing",
+    "editor",
+    "effect",
+    "either",
+    "else",
+    "email",
+    "empty",
+    "enable",
+    "enabled",
+    "end",
+    "ends",
+    "energy",
+    "engine",
+    "enough",
+    "enter",
+    "entire",
+    "entry",
+    "equal",
+    "error",
+    "errors",
+    "especially",
+    "even",
+    "evening",
+    "event",
+    "events",
+    "ever",
+    "every",
+    "everyone",
+    "everything",
+    "exact",
+    "exactly",
+    "example",
+    "examples",
+    "except",
+    "exist",
+    "exists",
+    "exit",
+    "expect",
+    "experience",
+    "explain",
+    "export",
+    "extra",
+    "face",
+    "fact",
+    "fail",
+    "failed",
+    "failing",
+    "fair",
+    "fall",
+    "false",
+    "family",
+    "far",
+    "fast",
+    "faster",
+    "fastest",
+    "favorite",
+    "feature",
+    "features",
+    "feedback",
+    "feel",
+    "feeling",
+    "feels",
+    "fell",
+    "felt",
+    "fetch",
+    "few",
+    "field",
+    "fields",
+    "figure",
+    "file",
+    "files",
+    "fill",
+    "filter",
+    "final",
+    "finally",
+    "find",
+    "finding",
+    "fine",
+    "finish",
+    "finished",
+    "fire",
+    "first",
+    "fit",
+    "five",
+    "fix",
+    "fixed",
+    "fixes",
+    "fixing",
+    "flag",
+    "flags",
+    "flow",
+    "focus",
+    "folder",
+    "follow",
+    "following",
+    "font",
+    "food",
+    "force",
+    "forget",
+    "forgot",
+    "form",
+    "format",
+    "forward",
+    "found",
+    "four",
+    "frame",
+    "free",
+    "fresh",
+    "friday",
+    "friend",
+    "friends",
+    "front",
+    "full",
+    "fully",
+    "fun",
+    "function",
+    "future",
+    "game",
+    "games",
+    "gaming",
+    "gave",
+    "general",
+    "generate",
+    "get",
+    "gets",
+    "getting",
+    "give",
+    "given",
+    "gives",
+    "giving",
+    "glad",
+    "global",
+    "goes",
+    "going",
+    "gone",
+    "good",
+    "google",
+    "got",
+    "gotta",
+    "gotten",
+    "grab",
+    "great",
+    "green",
+    "grid",
+    "group",
+    "groups",
+    "grow",
+    "guess",
+    "guide",
+    "guy",
+    "guys",
+    "half",
+    "hand",
+    "handle",
+    "happen",
+    "happened",
+    "happening",
+    "happens",
+    "happy",
+    "hard",
+    "harder",
+    "hardware",
+    "hate",
+    "having",
+    "head",
+    "header",
+    "health",
+    "hear",
+    "heard",
+    "heart",
+    "heavy",
+    "height",
+    "held",
+    "hello",
+    "help",
+    "helped",
+    "helpful",
+    "helping",
+    "here",
+    "hey",
+    "hide",
+    "high",
+    "higher",
+    "highlight",
+    "history",
+    "hit",
+    "hold",
+    "holding",
+    "home",
+    "honest",
+    "honestly",
+    "hope",
+    "hopefully",
+    "host",
+    "hot",
+    "hotkey",
+    "hour",
+    "hours",
+    "house",
+    "however",
+    "huge",
+    "human",
+    "hundred",
+    "icon",
+    "idea",
+    "ideas",
+    "ignore",
+    "image",
+    "images",
+    "immediately",
+    "import",
+    "important",
+    "improve",
+    "include",
+    "included",
+    "including",
+    "index",
+    "info",
+    "information",
+    "input",
+    "insert",
+    "inside",
+    "install",
+    "installed",
+    "installing",
+    "instance",
+    "instead",
+    "interface",
+    "internal",
+    "internet",
+    "invite",
+    "issue",
+    "issues",
+    "item",
+    "items",
+    "itself",
+    "job",
+    "join",
+    "joined",
+    "jump",
+    "keep",
+    "keeping",
+    "keeps",
+    "kept",
+    "key",
+    "keyboard",
+    "keys",
+    "kill",
+    "kind",
+    "kinda",
+    "knew",
+    "know",
+    "knowing",
+    "known",
+    "knows",
+    "label",
+    "lack",
+    "land",
+    "language",
+    "large",
+    "larger",
+    "last",
+    "late",
+    "later",
+    "latest",
+    "launch",
+    "layer",
+    "layout",
+    "lead",
+    "learn",
+    "least",
+    "leave",
+    "leaving",
+    "left",
+    "length",
+    "less",
+    "let",
+    "lets",
+    "letter",
+    "level",
+    "library",
+    "license",
+    "life",
+    "light",
+    "like",
+    "liked",
+    "likely",
+    "limit",
+    "limits",
+    "line",
+    "lines",
+    "link",
+    "links",
+    "list",
+    "listen",
+    "little",
+    "live",
+    "load",
+    "loaded",
+    "loading",
+    "local",
+    "locally",
+    "location",
+    "lock",
+    "log",
+    "logged",
+    "login",
+    "logs",
+    "long",
+    "longer",
+    "look",
+    "looked",
+    "looking",
+    "looks",
+    "loop",
+    "lose",
+    "loss",
+    "lost",
+    "lot",
+    "lots",
+    "loud",
+    "love",
+    "loved",
+    "low",
+    "lower",
+    "luck",
+    "lunch",
+    "machine",
+    "made",
+    "mail",
+    "main",
+    "mainly",
+    "major",
+    "make",
+    "makes",
+    "making",
+    "manage",
+    "manager",
+    "manual",
+    "many",
+    "map",
+    "mark",
+    "market",
+    "match",
+    "matches",
+    "matching",
+    "matter",
+    "max",
+    "maybe",
+    "mean",
+    "meaning",
+    "means",
+    "meant",
+    "media",
+    "meet",
+    "meeting",
+    "member",
+    "members",
+    "memory",
+    "mention",
+    "menu",
+    "message",
+    "messages",
+    "method",
+    "middle",
+    "million",
+    "min",
+    "mind",
+    "mine",
+    "mini",
+    "minimal",
+    "minute",
+    "minutes",
+    "miss",
+    "missed",
+    "missing",
+    "mistake",
+    "mix",
+    "mobile",
+    "mode",
+    "model",
+    "models",
+    "modern",
+    "modify",
+    "moment",
+    "monday",
+    "money",
+    "monitor",
+    "month",
+    "months",
+    "more",
+    "morning",
+    "most",
+    "mostly",
+    "mouse",
+    "move",
+    "moved",
+    "moving",
+    "much",
+    "multi",
+    "multiple",
+    "music",
+    "must",
+    "mute",
+    "name",
+    "named",
+    "names",
+    "native",
+    "natural",
+    "near",
+    "nearly",
+    "necessary",
+    "need",
+    "needed",
+    "needs",
+    "neither",
+    "network",
+    "never",
+    "new",
+    "newer",
+    "newest",
+    "news",
+    "next",
+    "nice",
+    "night",
+    "nine",
+    "nobody",
+    "noise",
+    "none",
+    "normal",
+    "normally",
+    "note",
+    "notes",
+    "nothing",
+    "notice",
+    "notify",
+    "now",
+    "number",
+    "numbers",
+    "object",
+    "obviously",
+    "off",
+    "offer",
+    "office",
+    "offline",
+    "often",
+    "okay",
+    "old",
+    "older",
+    "once",
+    "one",
+    "ones",
+    "online",
+    "only",
+    "open",
+    "opened",
+    "opening",
+    "opens",
+    "option",
+    "options",
+    "order",
+    "original",
+    "other",
+    "others",
+    "otherwise",
+    "outside",
+    "overall",
+    "overlay",
+    "own",
+    "owner",
+    "pack",
+    "package",
+    "packages",
+    "page",
+    "pages",
+    "paid",
+    "pair",
+    "panel",
+    "paper",
+    "parent",
+    "part",
+    "parts",
+    "party",
+    "pass",
+    "passed",
+    "passing",
+    "password",
+    "past",
+    "paste",
+    "patch",
+    "path",
+    "paths",
+    "pattern",
+    "pause",
+    "pay",
+    "paying",
+    "payment",
+    "people",
+    "per",
+    "percent",
+    "perfect",
+    "perform",
+    "performance",
+    "perhaps",
+    "period",
+    "permission",
+    "person",
+    "personal",
+    "phone",
+    "photo",
+    "phrase",
+    "pick",
+    "picked",
+    "picture",
+    "piece",
+    "pin",
+    "ping",
+    "place",
+    "plan",
+    "platform",
+    "play",
+    "played",
+    "player",
+    "playing",
+    "please",
+    "plugin",
+    "plus",
+    "point",
+    "points",
+    "policy",
+    "pop",
+    "popup",
+    "port",
+    "position",
+    "possible",
+    "post",
+    "posted",
+    "posting",
+    "posts",
+    "power",
+    "practice",
+    "prefer",
+    "prefix",
+    "present",
+    "press",
+    "pressed",
+    "pressing",
+    "pretty",
+    "prevent",
+    "preview",
+    "previous",
+    "price",
+    "pricing",
+    "primary",
+    "print",
+    "private",
+    "privacy",
+    "probably",
+    "problem",
+    "problems",
+    "process",
+    "processing",
+    "product",
+    "profile",
+    "program",
+    "progress",
+    "project",
+    "projects",
+    "prompt",
+    "prompts",
+    "proper",
+    "properly",
+    "protect",
+    "provide",
+    "provider",
+    "public",
+    "pull",
+    "push",
+    "pushed",
+    "put",
+    "putting",
+    "quality",
+    "query",
+    "question",
+    "questions",
+    "queue",
+    "quick",
+    "quickly",
+    "quiet",
+    "quit",
+    "quite",
+    "quote",
+    "radio",
+    "raise",
+    "ran",
+    "random",
+    "range",
+    "rate",
+    "rather",
+    "raw",
+    "reach",
+    "read",
+    "reading",
+    "ready",
+    "real",
+    "really",
+    "reason",
+    "receive",
+    "recent",
+    "recently",
+    "recommend",
+    "record",
+    "recording",
+    "red",
+    "reduce",
+    "reference",
+    "refresh",
+    "region",
+    "register",
+    "regular",
+    "related",
+    "release",
+    "releases",
+    "reload",
+    "remain",
+    "remember",
+    "remote",
+    "remove",
+    "removed",
+    "rename",
+    "render",
+    "repeat",
+    "replace",
+    "replied",
+    "reply",
+    "replying",
+    "report",
+    "repo",
+    "request",
+    "require",
+    "required",
+    "requires",
+    "research",
+    "reset",
+    "resize",
+    "resolve",
+    "resource",
+    "respect",
+    "respond",
+    "response",
+    "rest",
+    "restart",
+    "restore",
+    "result",
+    "results",
+    "resume",
+    "retry",
+    "return",
+    "returned",
+    "returns",
+    "review",
+    "rewrite",
+    "rich",
+    "right",
+    "ring",
+    "role",
+    "roles",
+    "roll",
+    "room",
+    "root",
+    "rough",
+    "round",
+    "route",
+    "row",
+    "rows",
+    "rule",
+    "rules",
+    "run",
+    "running",
+    "runs",
+    "runtime",
+    "safe",
+    "safely",
+    "said",
+    "same",
+    "sample",
+    "samples",
+    "saturday",
+    "save",
+    "saved",
+    "saving",
+    "saw",
+    "say",
+    "saying",
+    "says",
+    "scale",
+    "scan",
+    "scene",
+    "schedule",
+    "schema",
+    "school",
+    "scope",
+    "score",
+    "screen",
+    "screenshot",
+    "script",
+    "scroll",
+    "search",
+    "searching",
+    "second",
+    "seconds",
+    "secret",
+    "section",
+    "secure",
+    "security",
+    "see",
+    "seeing",
+    "seem",
+    "seems",
+    "seen",
+    "select",
+    "selected",
+    "selection",
+    "self",
+    "sell",
+    "send",
+    "sending",
+    "sense",
+    "sent",
+    "sentence",
+    "separate",
+    "series",
+    "serious",
+    "serve",
+    "server",
+    "servers",
+    "service",
+    "services",
+    "session",
+    "set",
+    "sets",
+    "setting",
+    "settings",
+    "setup",
+    "seven",
+    "several",
+    "shape",
+    "share",
+    "shared",
+    "sharing",
+    "sheet",
+    "shell",
+    "shift",
+    "ship",
+    "short",
+    "shortcut",
+    "shortcuts",
+    "shorter",
+    "shot",
+    "show",
+    "showed",
+    "showing",
+    "shown",
+    "shows",
+    "shut",
+    "shutdown",
+    "side",
+    "sidebar",
+    "sign",
+    "signal",
+    "signed",
+    "silent",
+    "similar",
+    "simple",
+    "simply",
+    "since",
+    "single",
+    "site",
+    "six",
+    "size",
+    "sizes",
+    "skip",
+    "skipped",
+    "sleep",
+    "slice",
+    "slide",
+    "slight",
+    "slightly",
+    "slow",
+    "slower",
+    "small",
+    "smaller",
+    "smart",
+    "smooth",
+    "snap",
+    "snapshot",
+    "snapshots",
+    "snippet",
+    "snippets",
+    "software",
+    "solid",
+    "solve",
+    "somebody",
+    "somehow",
+    "someone",
+    "something",
+    "sometimes",
+    "somewhat",
+    "somewhere",
+    "soon",
+    "sorry",
+    "sort",
+    "sorted",
+    "sound",
+    "sounds",
+    "source",
+    "sources",
+    "space",
+    "spaces",
+    "speak",
+    "speaker",
+    "speaking",
+    "special",
+    "specific",
+    "speech",
+    "speed",
+    "spell",
+    "spelling",
+    "spend",
+    "spent",
+    "split",
+    "spoke",
+    "spoken",
+    "spot",
+    "stable",
+    "stack",
+    "stage",
+    "stand",
+    "standard",
+    "star",
+    "start",
+    "started",
+    "starting",
+    "starts",
+    "state",
+    "static",
+    "status",
+    "stay",
+    "step",
+    "steps",
+    "stick",
+    "still",
+    "stock",
+    "stop",
+    "stopped",
+    "stopping",
+    "storage",
+    "store",
+    "stored",
+    "story",
+    "straight",
+    "stream",
+    "streaming",
+    "strict",
+    "string",
+    "strip",
+    "strong",
+    "structure",
+    "stuck",
+    "studio",
+    "study",
+    "stuff",
+    "style",
+    "styles",
+    "subject",
+    "submit",
+    "success",
+    "suddenly",
+    "suggest",
+    "suggestion",
+    "suggestions",
+    "summary",
+    "summer",
+    "sunday",
+    "super",
+    "support",
+    "supported",
+    "supports",
+    "sure",
+    "surface",
+    "swap",
+    "switch",
+    "switched",
+    "switching",
+    "symbol",
+    "sync",
+    "system",
+    "systems",
+    "tab",
+    "table",
+    "tabs",
+    "tag",
+    "tags",
+    "tail",
+    "take",
+    "taken",
+    "takes",
+    "taking",
+    "talk",
+    "talked",
+    "talking",
+    "talks",
+    "tap",
+    "target",
+    "targets",
+    "task",
+    "tasks",
+    "team",
+    "tech",
+    "technical",
+    "tell",
+    "telling",
+    "tells",
+    "temp",
+    "template",
+    "temporary",
+    "ten",
+    "tend",
+    "term",
+    "terminal",
+    "terms",
+    "test",
+    "tested",
+    "testing",
+    "tests",
+    "text",
+    "thank",
+    "thanks",
+    "theme",
+    "thing",
+    "things",
+    "think",
+    "thinking",
+    "thinks",
+    "third",
+    "though",
+    "thought",
+    "thousand",
+    "thread",
+    "threads",
+    "three",
+    "throw",
+    "thursday",
+    "thus",
+    "tier",
+    "tight",
+    "time",
+    "timeout",
+    "timer",
+    "times",
+    "tiny",
+    "tip",
+    "title",
+    "titles",
+    "today",
+    "together",
+    "toggle",
+    "token",
+    "tokens",
+    "told",
+    "tomorrow",
+    "tone",
+    "tonight",
+    "tool",
+    "tools",
+    "top",
+    "topic",
+    "total",
+    "totally",
+    "touch",
+    "toward",
+    "track",
+    "trade",
+    "traffic",
+    "train",
+    "transfer",
+    "transform",
+    "tray",
+    "treat",
+    "tree",
+    "trend",
+    "tried",
+    "trigger",
+    "trim",
+    "trip",
+    "trouble",
+    "true",
+    "truly",
+    "trust",
+    "try",
+    "trying",
+    "tuesday",
+    "tune",
+    "turn",
+    "turned",
+    "turning",
+    "turns",
+    "twice",
+    "two",
+    "type",
+    "typed",
+    "types",
+    "typical",
+    "typing",
+    "unable",
+    "understand",
+    "undo",
+    "unit",
+    "units",
+    "unknown",
+    "unless",
+    "unlike",
+    "unlock",
+    "unmute",
+    "unread",
+    "unsigned",
+    "update",
+    "updated",
+    "updates",
+    "updating",
+    "upgrade",
+    "upload",
+    "uploaded",
+    "upper",
+    "usage",
+    "use",
+    "used",
+    "useful",
+    "user",
+    "username",
+    "users",
+    "uses",
+    "using",
+    "usual",
+    "usually",
+    "valid",
+    "value",
+    "values",
+    "vanilla",
+    "variable",
+    "various",
+    "verify",
+    "version",
+    "versions",
+    "versus",
+    "via",
+    "video",
+    "view",
+    "viewing",
+    "views",
+    "virtual",
+    "visible",
+    "visit",
+    "visual",
+    "voice",
+    "volume",
+    "wait",
+    "waited",
+    "waiting",
+    "wake",
+    "walk",
+    "wall",
+    "wanna",
+    "want",
+    "wanted",
+    "wanting",
+    "wants",
+    "warm",
+    "warn",
+    "warning",
+    "watch",
+    "water",
+    "way",
+    "ways",
+    "weak",
+    "web",
+    "website",
+    "wednesday",
+    "week",
+    "weekend",
+    "weeks",
+    "weight",
+    "weird",
+    "welcome",
+    "well",
+    "went",
+    "west",
+    "whatever",
+    "whenever",
+    "wherever",
+    "whether",
+    "white",
+    "whole",
+    "wide",
+    "width",
+    "window",
+    "windows",
+    "winter",
+    "wire",
+    "wish",
+    "within",
+    "without",
+    "woman",
+    "won",
+    "wonder",
+    "word",
+    "words",
+    "work",
+    "worked",
+    "worker",
+    "working",
+    "works",
+    "workspace",
+    "world",
+    "worry",
+    "worse",
+    "worst",
+    "worth",
+    "wrap",
+    "write",
+    "writer",
+    "writing",
+    "written",
+    "wrong",
+    "wrote",
+    "yeah",
+    "year",
+    "years",
+    "yellow",
+    "yep",
+    "yes",
+    "yesterday",
+    "young",
+    "zero",
+    "zone",
+];
+
+fn is_function_stopword(lower: &str) -> bool {
+    FUNCTION_STOPWORDS.contains(&lower)
 }
 
-/// Normalize a token into a rough English phonetic consonant skeleton so ASR homophones
-/// and phonetic slips (e.g. "jama" <-> "Gemma", "tripod" <-> "Tripo3D"/"TryPod",
-/// "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl") match reliably.
+fn is_common_english_word(lower: &str) -> bool {
+    is_function_stopword(lower) || COMMON_ENGLISH_WORDS.contains(&lower)
+}
+
+fn spoken_digit_word_to_char(word: &str) -> Option<&'static str> {
+    match word {
+        "zero" => Some("0"),
+        "one" => Some("1"),
+        "two" => Some("2"),
+        "three" => Some("3"),
+        "four" => Some("4"),
+        "five" => Some("5"),
+        "six" => Some("6"),
+        "seven" => Some("7"),
+        "eight" => Some("8"),
+        "nine" => Some("9"),
+        _ => None,
+    }
+}
+
+/// Normalize text into ASCII lowercase alphanumerics with per-word spoken digits
+/// converted (`"jama three"` -> `"jama3"`, `"phone"` -> `"phone"`) and leet-speak
+/// `'0'` between letters mapped to `'o'` (`"Neur0map"` -> `"neuromap"`).
+fn normalize_for_matching(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for word in input.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if let Some(d) = spoken_digit_word_to_char(&lower) {
+            out.push_str(d);
+            continue;
+        }
+        let chars: Vec<char> = lower.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch == '0'
+                && i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].is_ascii_alphabetic()
+                && chars[i + 1].is_ascii_alphabetic()
+            {
+                out.push('o');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Normalize a token into an English phonetic consonant skeleton so ASR homophones
+/// and phonetic slips (e.g. `"cash os"` <-> `"cachy os"`/`"cachyos"`, `"jama three"`
+/// <-> `"Gemma 3"`, `"tripod"` <-> `"Tripo3D"`, `"kaylith"` <-> `"Kaelith"`,
+/// `"cube ctl"` <-> `"kubectl"`, `"roku"` <-> `"ryoku"`) match reliably.
 pub fn phonetic_key(input: &str) -> String {
-    let lower: String = input
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let lower = normalize_for_matching(input);
     if lower.is_empty() {
         return String::new();
     }
 
-    // Map common English sound-alike digraphs/letters before collapsing vowels.
+    // Map English sound-alike digraphs BEFORE single-letter collapses so "ch"/"sh"/"tch"
+    // share the same sibilant/affricate marker ('X') rather than collapsing "cachy" to "k".
     let replaced = lower
+        .replace("tch", "X")
+        .replace("sh", "X")
+        .replace("ch", "X")
         .replace("ph", "f")
         .replace("wh", "v")
         .replace("kn", "n")
         .replace("wr", "r")
+        .replace("gn", "n")
         .replace("gh", "")
         .replace("ck", "k")
         .replace("qu", "k")
+        .replace("dg", "g")
         .replace("x", "ks")
         .replace("ce", "se")
         .replace("ci", "si")
@@ -869,20 +2414,14 @@ pub fn phonetic_key(input: &str) -> String {
         .replace('j', "g")
         .replace('z', "s")
         .replace('w', "v")
-        .replace('y', "i")
-        // Spoken single-digit words & digits in compound names like "Tripo3D" / "Gemma 3"
-        .replace("three", "3")
-        .replace("two", "2")
-        .replace("one", "1")
-        .replace("four", "4")
-        .replace("five", "5");
+        .replace('y', "i");
 
     let mut out = String::with_capacity(replaced.len());
     let mut prev: Option<char> = None;
     for (idx, ch) in replaced.chars().enumerate() {
         let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u');
-        // Keep the very first character (even if a vowel) and all consonants/digits;
-        // drop interior vowels and silent 'h' after a consonant.
+        // Keep the very first character (even if a vowel) and all consonants/digits/'X';
+        // drop interior vowels and silent 'h'.
         if idx > 0 && (is_vowel || ch == 'h') {
             continue;
         }
@@ -891,6 +2430,28 @@ pub fn phonetic_key(input: &str) -> String {
         }
         out.push(ch);
         prev = Some(ch);
+    }
+    out
+}
+
+/// Collapse voiced/unvoiced English consonant twins (`d->t`, `b->p`, `g->k`, `v->f`)
+/// on top of [`phonetic_key`] so slips like `"wire card"` <-> `"wireguard"`,
+/// `"curb bros"` <-> `"kerberos"`, and `"sub a base"` <-> `"supabase"` match cleanly.
+fn voiced_class_key(phon: &str) -> String {
+    let mut out = String::with_capacity(phon.len());
+    let mut prev: Option<char> = None;
+    for ch in phon.chars() {
+        let mapped = match ch {
+            'd' => 't',
+            'b' => 'p',
+            'g' => 'k',
+            'v' => 'f',
+            other => other,
+        };
+        if prev != Some(mapped) {
+            out.push(mapped);
+            prev = Some(mapped);
+        }
     }
     out
 }
@@ -919,62 +2480,126 @@ fn is_distinctive_term(term: &str) -> bool {
 }
 
 fn clean_token_edges(raw: &str) -> &str {
-    raw.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+    // Strip leading '@'/'#' (Discord mentions/channels) and edge punctuation,
+    // while keeping trailing '+'/'#' for names like C++ or C#.
+    let trimmed_start = raw.trim_start_matches(|c: char| !c.is_alphanumeric());
+    trimmed_start.trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
 }
 
-/// Extract candidate terms (1-word and 2-word distinctive phrases) from the on-screen
-/// corpus and rank those that phonetically or fuzzily match words spoken in `raw_transcript`.
+/// Convenience wrapper returning just the matched on-screen term strings for a single corpus.
 pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &str) -> Vec<String> {
+    match_screen_terms_detailed(raw_transcript, screen_corpus, "")
+        .into_iter()
+        .map(|m| m.screen_term)
+        .collect()
+}
+
+/// Extract candidate terms (1-word, sub-tokens from URLs/paths/compounds, and 2-word phrases)
+/// across the ENTIRE captured display corpus and return ranked [`ScreenTermMatch`] pairs
+/// mapping misheard spoken spans to their exact on-screen spellings.
+pub fn match_screen_terms_detailed(
+    raw_transcript: &str,
+    active_corpus: &str,
+    full_corpus: &str,
+) -> Vec<ScreenTermMatch> {
     use std::collections::HashSet;
 
-    // 1. Collect spoken unigrams & bigrams (with normalized alpha + phonetic keys).
-    let spoken_raw: Vec<String> = raw_transcript
+    // 1. Collect spoken unigrams, bigrams, and trigrams with original surface text.
+    let spoken_tokens: Vec<String> = raw_transcript
         .split_whitespace()
         .map(clean_token_edges)
-        .filter(|w| w.chars().count() >= 2)
-        .map(|w| w.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
         .collect();
 
-    if spoken_raw.is_empty() {
+    if spoken_tokens.is_empty() {
         return Vec::new();
     }
 
     struct SpokenProbe {
+        spoken_orig: String,
         norm: String,
         phon: String,
-        is_bigram: bool,
+        voiced: String,
+        word_start: usize,
+        word_count: usize,
+        is_common: bool,
     }
 
     let mut probes: Vec<SpokenProbe> = Vec::new();
-    let mut seen_probes: HashSet<String> = HashSet::new();
+    let mut seen_probes: HashSet<(String, usize)> = HashSet::new();
 
-    for w in &spoken_raw {
-        if w.chars().count() < 3 || is_stopword(w) || w.chars().all(|c| c.is_ascii_digit()) {
+    for (idx, tok) in spoken_tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if tok.chars().count() < 3
+            || is_function_stopword(&lower)
+            || tok.chars().all(|c| c.is_ascii_digit())
+        {
             continue;
         }
-        let norm: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
-        if norm.len() >= 3 && seen_probes.insert(norm.clone()) {
-            let phon = phonetic_key(&norm);
+        let norm = normalize_for_matching(tok);
+        if norm.len() >= 3 && seen_probes.insert((norm.clone(), 1)) {
+            let phon = phonetic_key(tok);
+            let voiced = voiced_class_key(&phon);
             probes.push(SpokenProbe {
+                spoken_orig: tok.clone(),
                 norm,
                 phon,
-                is_bigram: false,
+                voiced,
+                word_start: idx,
+                word_count: 1,
+                is_common: is_common_english_word(&lower),
             });
         }
     }
 
-    for pair in spoken_raw.windows(2) {
-        let combined = format!("{}{}", pair[0], pair[1]);
-        let norm: String = combined.chars().filter(|c| c.is_alphanumeric()).collect();
-        if norm.len() >= 4
-            && !(is_stopword(&pair[0]) && is_stopword(&pair[1]))
-            && seen_probes.insert(norm.clone())
-        {
-            let phon = phonetic_key(&format!("{} {}", pair[0], pair[1]));
+    for (idx, pair) in spoken_tokens.windows(2).enumerate() {
+        let l0 = pair[0].to_ascii_lowercase();
+        let l1 = pair[1].to_ascii_lowercase();
+        if is_function_stopword(&l0) || is_function_stopword(&l1) {
+            continue;
+        }
+        let orig = format!("{} {}", pair[0], pair[1]);
+        let norm = normalize_for_matching(&orig);
+        if norm.len() >= 4 && seen_probes.insert((norm.clone(), 2)) {
+            let phon = phonetic_key(&orig);
+            let voiced = voiced_class_key(&phon);
             probes.push(SpokenProbe {
+                spoken_orig: orig,
                 norm,
                 phon,
-                is_bigram: true,
+                voiced,
+                word_start: idx,
+                word_count: 2,
+                is_common: false,
+            });
+        }
+    }
+
+    for (idx, tri) in spoken_tokens.windows(3).enumerate() {
+        let l0 = tri[0].to_ascii_lowercase();
+        let l2 = tri[2].to_ascii_lowercase();
+        // Allow short connectors like "a" or "of" in the middle (e.g. "sub a base" -> "supabase"),
+        // but never start or end a trigram on a pure function stopword.
+        if is_function_stopword(&l0) || is_function_stopword(&l2) {
+            continue;
+        }
+        let orig = format!("{} {} {}", tri[0], tri[1], tri[2]);
+        if orig.len() > 30 {
+            continue;
+        }
+        let norm = normalize_for_matching(&orig);
+        if norm.len() >= 5 && seen_probes.insert((norm.clone(), 3)) {
+            let phon = phonetic_key(&orig);
+            let voiced = voiced_class_key(&phon);
+            probes.push(SpokenProbe {
+                spoken_orig: orig,
+                norm,
+                phon,
+                voiced,
+                word_start: idx,
+                word_count: 3,
+                is_common: false,
             });
         }
     }
@@ -983,66 +2608,172 @@ pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &s
         return Vec::new();
     }
 
-    // 2. Collect unique candidate terms (1-word and 2-word phrases) from the full display corpus.
-    let mut candidates: Vec<String> = Vec::new();
-    let mut seen_cand: HashSet<String> = HashSet::new();
+    // 2. Collect ALL candidate terms (unigrams, URL/path sub-tokens, and 2-word phrases)
+    // across active window first, then full monitor, tracking frequency + active-window origin.
+    struct CandidateInfo {
+        surface: String,
+        count: u32,
+        in_active: bool,
+        is_phrase: bool,
+    }
 
-    for line in screen_corpus.lines() {
-        let words: Vec<&str> = line
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '|' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
-                    )
-            })
-            .map(clean_token_edges)
-            .filter(|w| {
-                let len = w.chars().count();
-                (3..=36).contains(&len) && w.chars().any(char::is_alphabetic)
-            })
-            .collect();
+    let mut cand_map: HashMap<String, CandidateInfo> = HashMap::new();
 
-        for &w in &words {
-            let lower = w.to_lowercase();
-            if is_stopword(&lower) {
-                continue;
+    let mut register_candidate = |raw_term: &str, in_active: bool, is_phrase: bool| {
+        if cand_map.len() >= MAX_SCREEN_CANDIDATES {
+            let key = raw_term.to_ascii_lowercase();
+            if let Some(existing) = cand_map.get_mut(&key) {
+                existing.count = existing.count.saturating_add(1);
+                existing.in_active |= in_active;
             }
-            if seen_cand.insert(lower) {
-                candidates.push(w.to_string());
+            return;
+        }
+        let key = raw_term.to_ascii_lowercase();
+        match cand_map.get_mut(&key) {
+            Some(existing) => {
+                existing.count = existing.count.saturating_add(1);
+                existing.in_active |= in_active;
+                // Prefer distinctive casing (e.g. "CachyOS" over "cachyos") when both appear.
+                if is_distinctive_term(raw_term) && !is_distinctive_term(&existing.surface) {
+                    existing.surface = raw_term.to_string();
+                }
+            }
+            None => {
+                cand_map.insert(
+                    key,
+                    CandidateInfo {
+                        surface: raw_term.to_string(),
+                        count: 1,
+                        in_active,
+                        is_phrase,
+                    },
+                );
             }
         }
+    };
 
-        // Also index 2-word phrases where at least one token is distinctive (e.g. "Gemma 3",
-        // "RTX 3070", "T3 Code", "Tripo 3D", "Next.js App").
-        for pair in words.windows(2) {
-            let p0 = pair[0];
-            let p1 = pair[1];
-            if p0.len() + p1.len() > 36 {
-                continue;
+    let mut index_corpus = |corpus: &str, in_active: bool| {
+        for line in corpus.lines() {
+            let words: Vec<&str> = line
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '|' | ','
+                                | ';'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '"'
+                                | '\''
+                                | '<'
+                                | '>'
+                        )
+                })
+                .map(clean_token_edges)
+                .filter(|w| !w.is_empty() && w.chars().any(char::is_alphabetic))
+                .collect();
+
+            for &w in &words {
+                let char_len = w.chars().count();
+                let lower = w.to_ascii_lowercase();
+
+                if (3..=36).contains(&char_len) {
+                    let distinctive = is_distinctive_term(w);
+                    // Skip plain common everyday English words ("break", "updates", "system")
+                    // as standalone rescue targets so they never hijack normal speech.
+                    if distinctive || !is_common_english_word(&lower) {
+                        register_candidate(w, in_active, false);
+                    }
+                }
+
+                // Also extract sub-tokens from URLs, file paths, mentions, and compound tokens
+                // (e.g. "https://tripo3d.ai/app", "github.com/Axyl07/Mandy", "cachy-os").
+                if w.contains(['/', ':', '=', '?', '&', '-', '_', '.']) {
+                    for seg in w.split(['/', ':', '=', '?', '&', '-', '_', '.']) {
+                        let clean_seg = clean_token_edges(seg);
+                        let seg_len = clean_seg.chars().count();
+                        if (3..=32).contains(&seg_len) && clean_seg.chars().any(char::is_alphabetic)
+                        {
+                            let seg_lower = clean_seg.to_ascii_lowercase();
+                            if seg_lower != "http"
+                                && seg_lower != "https"
+                                && seg_lower != "www"
+                                && seg_lower != "com"
+                                && seg_lower != "org"
+                                && seg_lower != "net"
+                                && (is_distinctive_term(clean_seg)
+                                    || !is_common_english_word(&seg_lower))
+                            {
+                                register_candidate(clean_seg, in_active, false);
+                            }
+                        }
+                    }
+                }
             }
-            if is_distinctive_term(p0) || is_distinctive_term(p1) {
-                let phrase = format!("{p0} {p1}");
-                let lower = phrase.to_lowercase();
-                if seen_cand.insert(lower) {
-                    candidates.push(phrase);
+
+            // Index 2-word phrases where neither word is a pure function stopword AND at least
+            // one word is distinctive OR a non-common domain word (captures "cachy os", "Gemma 3",
+            // "RTX 3070", "T3 Code", "Tripo 3D", "arch linux", etc.).
+            for pair in words.windows(2) {
+                let p0 = pair[0];
+                let p1 = pair[1];
+                let len0 = p0.chars().count();
+                let len1 = p1.chars().count();
+                if len0 < 2 || len1 < 2 || len0 + len1 > 36 {
+                    continue;
+                }
+                let l0 = p0.to_ascii_lowercase();
+                let l1 = p1.to_ascii_lowercase();
+                if is_function_stopword(&l0) || is_function_stopword(&l1) {
+                    continue;
+                }
+                let interesting = is_distinctive_term(p0)
+                    || is_distinctive_term(p1)
+                    || !is_common_english_word(&l0)
+                    || !is_common_english_word(&l1);
+                if interesting {
+                    let phrase = format!("{p0} {p1}");
+                    register_candidate(&phrase, in_active, true);
                 }
             }
         }
+    };
 
-        if candidates.len() >= 1800 {
-            break;
+    if !active_corpus.is_empty() {
+        index_corpus(active_corpus, true);
+    }
+    if !full_corpus.is_empty() {
+        // Only scan lines not already counted in active_corpus (active lines are a prefix of full_corpus).
+        if !active_corpus.is_empty() && full_corpus.starts_with(active_corpus) {
+            index_corpus(&full_corpus[active_corpus.len()..], false);
+        } else {
+            index_corpus(full_corpus, false);
         }
     }
 
-    // 3. Score each candidate against spoken probes.
-    let mut scored: Vec<(f64, String)> = Vec::new();
-    for cand in candidates {
-        let cand_norm: String = cand
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
+    if cand_map.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. Score each candidate against every spoken probe.
+    struct RawMatch {
+        spoken: String,
+        screen_term: String,
+        score: f64,
+        word_start: usize,
+        word_count: usize,
+        auto_replace: bool,
+        in_active_window: bool,
+    }
+
+    let mut raw_matches: Vec<RawMatch> = Vec::new();
+
+    for cand in cand_map.values() {
+        let cand_norm = normalize_for_matching(&cand.surface);
         if cand_norm.len() < 3 {
             continue;
         }
@@ -1050,55 +2781,64 @@ pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &s
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .collect();
-        let cand_phon = phonetic_key(&cand);
-        let distinctive = is_distinctive_term(&cand);
-        let cand_is_phrase = cand.contains(' ');
+        let cand_phon = phonetic_key(&cand.surface);
+        let cand_voiced = voiced_class_key(&cand_phon);
+        let distinctive = is_distinctive_term(&cand.surface);
+        let cand_lower = cand.surface.to_ascii_lowercase();
+        let cand_is_common = !cand.is_phrase && is_common_english_word(&cand_lower);
 
-        let mut best_score = 0.0_f64;
+        let mut best: Option<(f64, &SpokenProbe, bool)> = None;
 
         for probe in &probes {
-            // Length ratio guard prevents tiny words from accidentally matching huge strings.
             let max_len = probe.norm.len().max(cand_norm.len()) as f64;
             let min_len = probe.norm.len().min(cand_norm.len()) as f64;
-            if min_len / max_len < 0.50 {
+            let min_ratio = if probe.word_count >= 3 { 0.48 } else { 0.50 };
+            if min_len / max_len < min_ratio {
                 continue;
             }
 
-            // Exact normalized match (captures exact casing/digits/punctuation like "Tauri", "Tripo3D", "Gemma 3").
-            let score = if probe.norm == cand_norm {
-                if distinctive || cand_is_phrase {
+            // Skip plain identical words that don't need any casing/spelling rescue.
+            let base_score = if probe.norm == cand_norm {
+                if distinctive && probe.spoken_orig != cand.surface {
                     1.0
+                } else if cand.is_phrase && !probe.spoken_orig.eq_ignore_ascii_case(&cand.surface) {
+                    0.98
                 } else {
-                    // Plain all-lowercase word already spelled identically doesn't need hinting.
                     continue;
                 }
             } else {
-                // Direct edit/Jaro-Winkler similarity (catches "tripod" <-> "Tripo3D" / "TryPod" / "Tripo").
                 let jw = strsim::jaro_winkler(&probe.norm, &cand_norm);
                 let lev = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
 
-                // Prefix/alpha similarity (e.g. "tripod" vs "tripo3d" -> alpha "tripo" vs "tripod").
                 let alpha_jw = if cand_alpha.len() >= 4 {
                     let probe_alpha: String = probe
                         .norm
                         .chars()
                         .filter(|c| c.is_ascii_alphabetic())
                         .collect();
-                    strsim::jaro_winkler(&probe_alpha, &cand_alpha)
+                    if probe_alpha.len() >= 4 {
+                        strsim::jaro_winkler(&probe_alpha, &cand_alpha)
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
 
-                // Phonetic skeleton similarity (catches "jama 3" <-> "Gemma 3", "kaylith" <-> "Kaelith",
-                // "cube ctl" <-> "kubectl", "tripod" <-> "TryPod"/"Tripo3D").
+                // Exact or near-exact phonetic consonant-skeleton match (handles "cash os" <->
+                // "cachy os"/"cachyos", "jama three" <-> "Gemma 3", "roku" <-> "ryoku",
+                // "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl", "zoo stand" <-> "zustand").
                 let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
-                    if probe.phon == cand_phon && probe.phon.len() >= 2 {
+                    if probe.phon == cand_phon
+                        && probe.phon.len() >= 2
+                        && (jw >= 0.68 || lev >= 0.45)
+                    {
                         0.94
                     } else {
                         let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
                         let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
-                        if p_jw >= 0.85 && p_lev >= 0.65 {
-                            0.86
+                        if p_jw >= 0.85 && p_lev >= 0.65 && jw >= 0.72 {
+                            0.87
                         } else {
                             0.0
                         }
@@ -1107,61 +2847,157 @@ pub fn match_screen_terms_for_transcript(raw_transcript: &str, screen_corpus: &s
                     0.0
                 };
 
-                // Soundex agreement boosted by edit distance so unrelated same-soundex words don't leak.
-                let soundex_boost = if !probe.is_bigram
-                    && !cand_is_phrase
+                // Voiced/unvoiced consonant twin match (handles "wire card" <-> "wireguard",
+                // "curb bros" <-> "kerberos", "sub a base" <-> "supabase").
+                let voiced_score = if probe.phon.len() >= 3
+                    && !cand_voiced.is_empty()
+                    && probe.voiced == cand_voiced
+                    && (jw >= 0.74 || lev >= 0.55)
+                {
+                    0.90
+                } else {
+                    0.0
+                };
+
+                // Soundex agreement backed by edit similarity.
+                let soundex_boost = if probe.word_count == 1
+                    && !cand.is_phrase
                     && cand_alpha.len() >= 4
                     && natural::phonetics::soundex(&probe.norm, &cand_alpha)
-                    && jw >= 0.72
+                    && jw >= 0.74
                 {
                     0.88
                 } else {
                     0.0
                 };
 
-                let lexical = if jw >= 0.86 && lev >= 0.60 {
+                let lexical = if jw >= 0.84 && lev >= 0.60 {
                     jw * 0.6 + lev * 0.4
-                } else if alpha_jw >= 0.88 && distinctive {
+                } else if alpha_jw >= 0.88 && (distinctive || !cand_is_common) {
                     alpha_jw * 0.90
                 } else {
                     0.0
                 };
 
-                let mut s = lexical.max(phon_score).max(soundex_boost);
-                if distinctive && s > 0.0 {
-                    s += 0.04;
-                }
-                s
+                lexical.max(phon_score).max(voiced_score).max(soundex_boost)
             };
 
-            if score > best_score {
-                best_score = score;
+            if base_score <= 0.0 {
+                continue;
+            }
+
+            let mut total = base_score;
+            if distinctive {
+                total += 0.04;
+            }
+            if cand.in_active {
+                total += 0.04;
+            }
+            if cand.count >= 3 {
+                total += 0.05;
+            } else if cand.count >= 2 {
+                total += 0.03;
+            }
+            if probe.word_count >= 2 {
+                total += 0.03;
+            }
+            // Slight preference when candidate word count matches spoken phrase structure
+            // (e.g. "Cash OS" -> "cachy os" when both "cachy os" and "cachyos" are on screen).
+            let cand_words = cand.surface.split_whitespace().count();
+            if cand_words == probe.word_count {
+                total += 0.01;
+            }
+
+            let threshold =
+                if distinctive || cand.in_active || cand.count >= 2 || probe.word_count >= 2 {
+                    0.83
+                } else {
+                    0.87
+                };
+
+            // Extra caution when a common everyday spoken unigram tries to match a plain
+            // background word: require strong base similarity.
+            if probe.word_count == 1 && probe.is_common && !distinctive && base_score < 0.86 {
+                continue;
+            }
+
+            if total >= threshold {
+                let auto_replace = !cand_is_common
+                    && base_score >= 0.85
+                    && total >= 0.91
+                    && (probe.word_count >= 2
+                        || !probe.is_common
+                        || (distinctive && cand.in_active));
+
+                if best.is_none_or(|(s, _, _)| total > s) {
+                    best = Some((total, probe, auto_replace));
+                }
             }
         }
 
-        // Only surface high-confidence matches (distinctive terms have a slightly friendlier bar).
-        let threshold = if distinctive { 0.82 } else { 0.89 };
-        if best_score >= threshold {
-            scored.push((best_score, cand));
+        if let Some((score, probe, auto_replace)) = best {
+            raw_matches.push(RawMatch {
+                spoken: probe.spoken_orig.clone(),
+                screen_term: cand.surface.clone(),
+                score,
+                word_start: probe.word_start,
+                word_count: probe.word_count,
+                auto_replace,
+                in_active_window: cand.in_active,
+            });
         }
     }
 
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.len().cmp(&a.1.len()))
+    // 4. Resolve overlapping spoken spans cleanly: prefer multi-word spoken spans
+    // ("Cash OS" -> "cachy os") over partial unigrams ("Cash" -> "cachy"), then highest score.
+    raw_matches.sort_by(|a, b| {
+        b.word_count
+            .cmp(&a.word_count)
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.screen_term.len().cmp(&a.screen_term.len()))
     });
 
-    let mut out = Vec::new();
-    let mut seen_out: HashSet<String> = HashSet::new();
-    for (_, term) in scored {
-        if seen_out.insert(term.to_lowercase()) {
-            out.push(term);
-            if out.len() >= MAX_MATCHED_SCREEN_TERMS {
-                break;
-            }
+    let mut out: Vec<ScreenTermMatch> = Vec::new();
+    let mut covered_words: HashSet<usize> = HashSet::new();
+    let mut seen_terms: HashSet<String> = HashSet::new();
+    let mut seen_spoken: HashSet<String> = HashSet::new();
+
+    for m in raw_matches {
+        let span_indices: Vec<usize> = (m.word_start..m.word_start + m.word_count).collect();
+        if span_indices.iter().any(|idx| covered_words.contains(idx)) {
+            continue;
+        }
+        let spoken_key = m.spoken.to_ascii_lowercase();
+        let term_key = m.screen_term.to_ascii_lowercase();
+        if !seen_spoken.insert(spoken_key) || !seen_terms.insert(term_key) {
+            continue;
+        }
+        for idx in span_indices {
+            covered_words.insert(idx);
+        }
+        out.push(ScreenTermMatch {
+            spoken: m.spoken,
+            screen_term: m.screen_term,
+            score: m.score,
+            auto_replace: m.auto_replace,
+            in_active_window: m.in_active_window,
+        });
+        if out.len() >= MAX_MATCHED_SCREEN_TERMS {
+            break;
         }
     }
+
+    // Present highest-confidence matches first.
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.spoken.len().cmp(&a.spoken.len()))
+    });
     out
 }
 
@@ -1505,35 +3341,50 @@ fn capture_for_snapshot(
     // 4d. Full-display native Windows OCR (Windows.Media.Ocr) + visible window titles.
     // Runs off-thread while the user speaks (0 ms added to mic startup), capturing text
     // across ALL visible windows on the active monitor (including windows open on top,
-    // Electron/browser panes, PDFs, and canvases) while masking any privacy-denylisted
-    // windows black before OCR.
+    // Electron/browser panes, PDFs, and canvases) while prioritizing the active window
+    // and Z-order-masking any privacy-denylisted windows black before OCR.
+    let mut active_screen_text: Option<String> = None;
     let mut full_screen_text: Option<String> = None;
     if config.screen_context_enabled {
-        let mut corpus_lines: Vec<String> = Vec::new();
+        let mut active_lines: Vec<String> = Vec::new();
+        let mut background_lines: Vec<String> = Vec::new();
+
+        if !window_title.trim().is_empty() {
+            active_lines.push(window_title.trim().to_string());
+        }
         if let Some(ref uia_text) = screen_context {
             if !uia_text.trim().is_empty() {
-                corpus_lines.push(uia_text.trim().to_string());
+                active_lines.push(uia_text.trim().to_string());
             }
         }
-        if let Some((visible_titles, ocr_lines)) =
+        if let Some((visible_titles, active_ocr_lines, other_ocr_lines)) =
             capture_display_ocr_windows(hwnd, &config.privacy_denylist)
         {
+            // Keep ALL active-window OCR lines (including repeated chat terms) so frequency
+            // boosting accurately reflects topics discussed multiple times on screen.
+            active_lines.extend(active_ocr_lines);
             for t in visible_titles {
-                if !corpus_lines.iter().any(|c| c.eq_ignore_ascii_case(&t)) {
-                    corpus_lines.push(t);
+                if !background_lines.iter().any(|c| c.eq_ignore_ascii_case(&t)) {
+                    background_lines.push(t);
                 }
             }
-            for line in ocr_lines {
-                if !corpus_lines.iter().any(|c| c == &line) {
-                    corpus_lines.push(line);
-                }
-            }
+            background_lines.extend(other_ocr_lines);
         }
-        if !corpus_lines.is_empty() {
-            let full = truncate_chars(&corpus_lines.join("\n"), MAX_FULL_SCREEN_TEXT_CHARS);
+
+        if !active_lines.is_empty() {
+            active_screen_text = Some(truncate_chars(
+                &active_lines.join("\n"),
+                MAX_FULL_SCREEN_TEXT_CHARS,
+            ));
+        }
+
+        let mut all_lines = active_lines;
+        all_lines.extend(background_lines);
+        if !all_lines.is_empty() {
+            let full = truncate_chars(&all_lines.join("\n"), MAX_FULL_SCREEN_TEXT_CHARS);
             if screen_context.as_ref().map(|s| s.len()).unwrap_or(0) < 200 {
                 screen_context =
-                    normalize_snippet(&corpus_lines.join(" | "), MAX_SCREEN_CONTEXT_CHARS);
+                    normalize_snippet(&all_lines.join(" | "), MAX_SCREEN_CONTEXT_CHARS);
             }
             full_screen_text = Some(full);
         }
@@ -1578,6 +3429,11 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        active_screen_text: if config.screen_context_enabled {
+            active_screen_text
+        } else {
+            None
+        },
         full_screen_text: if config.screen_context_enabled {
             full_screen_text
         } else {
@@ -1586,14 +3442,67 @@ fn capture_for_snapshot(
     }
 }
 
-/// Capture the active monitor containing `fg_hwnd`, black-mask any visible privacy-denylisted
-/// windows on that monitor, and run Windows built-in offline `Windows.Media.Ocr.OcrEngine` to
-/// extract all visible display text (including windows open on top and Electron/browser apps).
+/// Subtract an occluding rectangle (`occ`) from `target`, returning up to 4 non-overlapping
+/// visible strips of `target` outside `occ`. Used so privacy-denylisted windows strictly
+/// behind the active foreground window never black out text in the active window.
+#[cfg(windows)]
+fn subtract_rect(
+    target: windows::Win32::Foundation::RECT,
+    occ: windows::Win32::Foundation::RECT,
+) -> Vec<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Foundation::RECT;
+    let ox0 = target.left.max(occ.left);
+    let oy0 = target.top.max(occ.top);
+    let ox1 = target.right.min(occ.right);
+    let oy1 = target.bottom.min(occ.bottom);
+    if ox1 <= ox0 || oy1 <= oy0 {
+        return vec![target];
+    }
+    let mut out = Vec::with_capacity(4);
+    if oy0 > target.top {
+        out.push(RECT {
+            left: target.left,
+            top: target.top,
+            right: target.right,
+            bottom: oy0,
+        });
+    }
+    if target.bottom > oy1 {
+        out.push(RECT {
+            left: target.left,
+            top: oy1,
+            right: target.right,
+            bottom: target.bottom,
+        });
+    }
+    if ox0 > target.left {
+        out.push(RECT {
+            left: target.left,
+            top: oy0,
+            right: ox0,
+            bottom: oy1,
+        });
+    }
+    if target.right > ox1 {
+        out.push(RECT {
+            left: ox1,
+            top: oy0,
+            right: target.right,
+            bottom: oy1,
+        });
+    }
+    out
+}
+
+/// Capture the active monitor containing `fg_hwnd`, Z-order black-mask any visible
+/// privacy-denylisted windows on that monitor, and run Windows built-in offline
+/// `Windows.Media.Ocr.OcrEngine` to extract all visible display text, splitting lines
+/// inside the active foreground window ahead of background windows.
 #[cfg(windows)]
 fn capture_display_ocr_windows(
     fg_hwnd: windows::Win32::Foundation::HWND,
     privacy_denylist: &[String],
-) -> Option<(Vec<String>, Vec<String>)> {
+) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
     use std::path::Path;
     use std::time::Instant;
     use windows::core::{BOOL, PWSTR};
@@ -1637,10 +3546,37 @@ fn capture_display_ocr_windows(
         return None;
     }
 
-    // 2. Enumerate visible top-level windows on this monitor: collect safe titles and
-    // privacy-denylisted rectangles to black-mask before OCR.
+    // Capture foreground window bounds clipped to the active monitor so we can both
+    // avoid over-masking it with background denylisted windows AND prioritize its OCR text.
+    let fg_rel_rect: Option<RECT> = {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(fg_hwnd, &mut r) }.is_ok() {
+            let fx0 = r.left.max(mon.left) - mon.left;
+            let fy0 = r.top.max(mon.top) - mon.top;
+            let fx1 = r.right.min(mon.right) - mon.left;
+            let fy1 = r.bottom.min(mon.bottom) - mon.top;
+            if fx1 > fx0 && fy1 > fy0 {
+                Some(RECT {
+                    left: fx0,
+                    top: fy0,
+                    right: fx1,
+                    bottom: fy1,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // 2. Enumerate visible top-level windows top-to-bottom (Z-order) on this monitor:
+    // collect safe titles and privacy-denylisted rectangles to black-mask before OCR.
     struct EnumCtx<'a> {
         mon: RECT,
+        fg_hwnd: HWND,
+        fg_rel_rect: Option<RECT>,
+        seen_fg: bool,
         denylist: &'a [String],
         visible_titles: Vec<String>,
         masked_rects: Vec<RECT>,
@@ -1648,6 +3584,9 @@ fn capture_display_ocr_windows(
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+        if hwnd == ctx.fg_hwnd {
+            ctx.seen_fg = true;
+        }
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return BOOL(1);
         }
@@ -1715,13 +3654,24 @@ fn capture_display_ocr_windows(
         };
 
         if is_privacy_redacted(&proc_name, &title, ctx.denylist) {
-            ctx.masked_rects.push(RECT {
+            let rel = RECT {
                 left: ix0 - ctx.mon.left,
                 top: iy0 - ctx.mon.top,
                 right: ix1 - ctx.mon.left,
                 bottom: iy1 - ctx.mon.top,
-            });
-        } else if ctx.visible_titles.len() < 12
+            };
+            if ctx.seen_fg {
+                // Denylisted window is behind the active window: only mask exposed strips
+                // outside the active window so we never black out the user's active chat/editor.
+                if let Some(fg_r) = ctx.fg_rel_rect {
+                    ctx.masked_rects.extend(subtract_rect(rel, fg_r));
+                } else {
+                    ctx.masked_rects.push(rel);
+                }
+            } else {
+                ctx.masked_rects.push(rel);
+            }
+        } else if ctx.visible_titles.len() < 16
             && !ctx
                 .visible_titles
                 .iter()
@@ -1734,6 +3684,9 @@ fn capture_display_ocr_windows(
 
     let mut enum_ctx = EnumCtx {
         mon,
+        fg_hwnd,
+        fg_rel_rect,
+        seen_fg: false,
         denylist: privacy_denylist,
         visible_titles: Vec::new(),
         masked_rects: Vec::new(),
@@ -1745,7 +3698,8 @@ fn capture_display_ocr_windows(
         )
     };
 
-    // 3. Downscale if > OCR_MAX_WIDTH so 1440p/4K screens OCR quickly (~100-180 ms).
+    // 3. Preserve crisp 1:1 native pixels up to OCR_MAX_WIDTH (2560px) so 1080p/1440p
+    // Discord/IDE fonts stay razor-sharp; only downscale 4K+ monitors.
     let (dst_w, dst_h) = if mon_w > OCR_MAX_WIDTH {
         let scaled_h = ((mon_h as f64) * (OCR_MAX_WIDTH as f64) / (mon_w as f64)).round() as i32;
         (OCR_MAX_WIDTH, scaled_h.max(1))
@@ -1757,12 +3711,12 @@ fn capture_display_ocr_windows(
     let bgra_bytes: Vec<u8> = unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
-            return Some((enum_ctx.visible_titles, Vec::new()));
+            return Some((enum_ctx.visible_titles, Vec::new(), Vec::new()));
         }
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.0.is_null() {
             ReleaseDC(None, screen_dc);
-            return Some((enum_ctx.visible_titles, Vec::new()));
+            return Some((enum_ctx.visible_titles, Vec::new(), Vec::new()));
         }
 
         let bmi = BITMAPINFO {
@@ -1785,7 +3739,7 @@ fn capture_display_ocr_windows(
                 _ => {
                     let _ = DeleteDC(mem_dc);
                     ReleaseDC(None, screen_dc);
-                    return Some((enum_ctx.visible_titles, Vec::new()));
+                    return Some((enum_ctx.visible_titles, Vec::new(), Vec::new()));
                 }
             };
 
@@ -1838,14 +3792,15 @@ fn capture_display_ocr_windows(
     };
 
     if bgra_bytes.is_empty() {
-        return Some((enum_ctx.visible_titles, Vec::new()));
+        return Some((enum_ctx.visible_titles, Vec::new(), Vec::new()));
     }
+
+    let sx = (dst_w as f64) / (mon_w as f64);
+    let sy = (dst_h as f64) / (mon_h as f64);
 
     // 5. Black-mask every privacy-denylisted window rectangle in the captured BGRA buffer!
     let mut masked_bgra = bgra_bytes;
     if !enum_ctx.masked_rects.is_empty() {
-        let sx = (dst_w as f64) / (mon_w as f64);
-        let sy = (dst_h as f64) / (mon_h as f64);
         let stride = (dst_w as usize) * 4;
         for r in &enum_ctx.masked_rects {
             let x0 = ((r.left as f64 * sx).floor() as i32).clamp(0, dst_w) as usize;
@@ -1862,8 +3817,20 @@ fn capture_display_ocr_windows(
         }
     }
 
+    // Active window bounds in scaled OCR bitmap coordinates so we can tag lines inside
+    // the active window (e.g. Discord) ahead of unrelated background windows.
+    let fg_scaled: Option<(f32, f32, f32, f32)> = fg_rel_rect.map(|r| {
+        (
+            (r.left as f64 * sx) as f32,
+            (r.top as f64 * sy) as f32,
+            (r.right as f64 * sx) as f32,
+            (r.bottom as f64 * sy) as f32,
+        )
+    });
+
     // 6. Run Windows built-in offline WinRT OcrEngine on the BGRA SoftwareBitmap.
-    let mut ocr_lines: Vec<String> = Vec::new();
+    let mut active_ocr_lines: Vec<String> = Vec::new();
+    let mut other_ocr_lines: Vec<String> = Vec::new();
     let ocr_res: windows::core::Result<()> = (|| {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
         let buffer = CryptographicBuffer::CreateFromByteArray(&masked_bgra)?;
@@ -1880,25 +3847,44 @@ fn capture_display_ocr_windows(
             let trimmed = text.trim();
             if trimmed.len() >= 2 {
                 total_chars += trimmed.chars().count() + 1;
-                ocr_lines.push(trimmed.to_string());
+                let in_active = fg_scaled.is_none_or(|(fx0, fy0, fx1, fy1)| {
+                    if let Ok(words) = line.Words() {
+                        if let Some(first_word) = words.into_iter().next() {
+                            if let Ok(br) = first_word.BoundingRect() {
+                                let cx = br.X + br.Width * 0.5;
+                                let cy = br.Y + br.Height * 0.5;
+                                return cx >= fx0 && cx <= fx1 && cy >= fy0 && cy <= fy1;
+                            }
+                        }
+                    }
+                    true
+                });
+                if in_active {
+                    active_ocr_lines.push(trimmed.to_string());
+                } else {
+                    other_ocr_lines.push(trimmed.to_string());
+                }
             }
         }
         Ok(())
     })();
 
     if let Err(e) = ocr_res {
-        log::debug!("Windows display OCR unavailable/failed: {e}");
+        log::warn!("Windows display OCR unavailable/failed: {e}");
     } else {
         log::debug!(
-            "Windows display OCR extracted {} lines ({} titles, {} masked rects) in {:?}",
-            ocr_lines.len(),
+            "Windows display OCR extracted {} active + {} background lines ({} titles, {} masked rects, {}x{}) in {:?}",
+            active_ocr_lines.len(),
+            other_ocr_lines.len(),
             enum_ctx.visible_titles.len(),
             enum_ctx.masked_rects.len(),
+            dst_w,
+            dst_h,
             started.elapsed()
         );
     }
 
-    Some((enum_ctx.visible_titles, ocr_lines))
+    Some((enum_ctx.visible_titles, active_ocr_lines, other_ocr_lines))
 }
 
 /// Safe Windows clipboard selection fallback: snapshots clipboard sequence number + text,
@@ -2893,6 +4879,11 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        active_screen_text: if config.screen_context_enabled {
+            screen_context.clone()
+        } else {
+            None
+        },
         full_screen_text: if config.screen_context_enabled {
             full_screen_text
         } else {
@@ -3450,6 +5441,11 @@ fn capture_for_snapshot(
         },
         redacted_for_privacy: false,
         is_terminal,
+        active_screen_text: if config.screen_context_enabled {
+            screen_context.clone()
+        } else {
+            None
+        },
         full_screen_text: None,
     }
 }
@@ -3565,6 +5561,7 @@ mod tests {
             selected_text: Some("make this text cleaner please".into()),
             redacted_for_privacy: false,
             is_terminal: false,
+            active_screen_text: None,
             full_screen_text: None,
         };
 
@@ -3740,7 +5737,137 @@ Reviewer: Kaelith Vance
         };
         let msg = format_user_message_with_context("I opened tripod and jama three", Some(&ctx));
         assert!(msg.contains("On-screen terms matching spoken words"));
-        assert!(msg.contains("Tripo3D"));
+        assert!(msg.contains("-> \"Tripo3D\""));
         assert!(msg.contains("Gemma 3"));
+    }
+
+    #[test]
+    fn rescues_discord_cachy_os_and_lowercase_chat_terms_without_false_positives() {
+        let discord_ocr = "\
+Axyl RUBY 01:57 AM
+Yo guys I wanna install ryoku for both gaming and coding work, should I go with cachy os version or arch. I'd prefer it to be stable, I know arch is known to break things with updates
+@Axyl RUBY Yo guys I wanna install ryoku for both gaming and coding work, should I go with cachy os version or arch
+elite ball knower FMHY 02:18 AM
+they're both arch
+Fyt RYKU 02:26 AM
+cachy is just arch with a few more features
+Kranczson COS 02:43 AM
+I've been using vanilla cachyos on kde for over a year, I never had any stability issues, everything always worked and it automatically takes snapshots of the system so you can always go back
+Ryoku does it too, and I love cachyos so I use the cachy version
+Prime_79 TQQ 02:51 AM
+You can try out nixos if you want a really stable system, but you gotta learn some things for that so..
+Neur0map RYKU 03:11 AM
+Check https://tripo3d.ai/app and wireguard, zustand, kerberos, supabase
+";
+        let ctx = ContextCapture {
+            app_name: "Discord.exe".into(),
+            window_title: "Discord".into(),
+            active_screen_text: Some(discord_ocr.to_string()),
+            full_screen_text: Some(discord_ocr.to_string()),
+            ..Default::default()
+        };
+
+        // 1. Exact user scenario: "Cash OS" -> "cachy os"/"cachyos", while "broke" must NOT become "break".
+        let transcript = "Thank you guys for your helpful suggestions. I think I'm going to go with Cash OS for now because I already have a system with Arch Linux installed and it broke multiple times itself due to updates. So I think I'm going to try Cash OS for now.";
+        let matches = match_screen_terms_for_context(transcript, Some(&ctx));
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.spoken.eq_ignore_ascii_case("Cash OS")
+                    && (m.screen_term.eq_ignore_ascii_case("cachy os")
+                        || m.screen_term.eq_ignore_ascii_case("cachyos"))
+                    && m.auto_replace),
+            "expected auto_replace match for Cash OS -> cachy os/cachyos, got {:?}",
+            matches
+        );
+        assert!(
+            !matches
+                .iter()
+                .any(|m| m.spoken.eq_ignore_ascii_case("broke")
+                    || m.screen_term.eq_ignore_ascii_case("break")),
+            "must NOT match common word broke -> break, got {:?}",
+            matches
+        );
+
+        let rescued = apply_screen_term_replacements(transcript, Some(&ctx));
+        assert!(
+            !rescued.contains("Cash OS"),
+            "expected all occurrences of Cash OS to be replaced, got: {rescued}"
+        );
+        assert!(
+            rescued.contains("cachy os") || rescued.contains("cachyos"),
+            "expected cachy os/cachyos in rescued output, got: {rescued}"
+        );
+        assert!(
+            rescued.contains("it broke multiple times itself due to updates"),
+            "expected normal English clause untouched, got: {rescued}"
+        );
+
+        // 2. Other lowercase chat terms, voiced/unvoiced slips, trigrams, leet-speak & URL sub-tokens.
+        let chat_transcript =
+            "I want roku, nick sauce, wire card, zoo stand, curb bros, sub a base, neuro map, and tripod";
+        let chat_rescued = apply_screen_term_replacements(chat_transcript, Some(&ctx));
+        assert!(
+            chat_rescued.contains("ryoku") || chat_rescued.contains("Ryoku"),
+            "expected ryoku in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("nixos"),
+            "expected nixos in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("wireguard"),
+            "expected wireguard in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("zustand"),
+            "expected zustand in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("kerberos"),
+            "expected kerberos in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("supabase"),
+            "expected supabase in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("Neur0map"),
+            "expected Neur0map in: {chat_rescued}"
+        );
+        assert!(
+            chat_rescued.contains("tripo3d"),
+            "expected URL sub-token tripo3d in: {chat_rescued}"
+        );
+
+        // 3. Common spoken unigram ("cash") must NOT be blindly force-replaced without LLM context.
+        let money_sentence = "I paid in cash for lunch today.";
+        let money_rescued = apply_screen_term_replacements(money_sentence, Some(&ctx));
+        assert_eq!(
+            money_rescued, money_sentence,
+            "common spoken unigram 'cash' should not be deterministically overwritten"
+        );
+    }
+
+    #[test]
+    fn scans_dense_screen_beyond_previous_1800_candidate_limit() {
+        let mut dense = String::new();
+        for i in 0..2400 {
+            dense.push_str(&format!("MemberName{i} channeltopic{i}\n"));
+        }
+        dense.push_str("Final message at bottom: try cachyos today\n");
+
+        let ctx = ContextCapture {
+            app_name: "Discord.exe".into(),
+            window_title: "Discord".into(),
+            active_screen_text: Some(dense.clone()),
+            full_screen_text: Some(dense),
+            ..Default::default()
+        };
+        let rescued = apply_screen_term_replacements("I will try Cash OS today", Some(&ctx));
+        assert!(
+            rescued.contains("cachyos"),
+            "expected bottom-of-screen cachyos to be rescued even after 2400+ terms, got: {rescued}"
+        );
     }
 }

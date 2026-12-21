@@ -286,7 +286,10 @@ pub(crate) async fn process_transcription_output_for_session(
         };
         match outcome {
             PostProcessOutcome::Skipped => {}
-            PostProcessOutcome::Failed => post_process_failed = true,
+            PostProcessOutcome::Failed => {
+                post_process_failed = true;
+                final_text = context::apply_screen_term_replacements(&final_text, captured_context);
+            }
             PostProcessOutcome::Done(processed_text) => {
                 let with_breaks = post_process::restore_voice_command_tokens(
                     &processed_text,
@@ -306,6 +309,9 @@ pub(crate) async fn process_transcription_output_for_session(
                 }
             }
         }
+    } else if settings.context.screen_context_enabled {
+        // Even when Stage-2 LLM is disabled, rescue unambiguous high-confidence on-screen terms.
+        final_text = context::apply_screen_term_replacements(&final_text, captured_context);
     }
 
     ProcessedTranscription {
@@ -675,8 +681,10 @@ impl ShortcutAction for TranscribeAction {
                             } else {
                                 raw_text.as_str()
                             };
-                            let captured_context = if post_process {
-                                SESSION_CONTEXT.take_session(session_id, Duration::from_millis(350))
+                            let captured_context = if post_process
+                                || stop_settings.context.screen_context_enabled
+                            {
+                                SESSION_CONTEXT.take_session(session_id, Duration::from_millis(700))
                             } else {
                                 None
                             };
