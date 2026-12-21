@@ -2505,11 +2505,30 @@ pub fn match_screen_terms_detailed(
     use std::collections::HashSet;
 
     // 1. Collect spoken unigrams, bigrams, and trigrams with original surface text.
-    let spoken_tokens: Vec<String> = raw_transcript
+    // Track whether each token ended with clause-breaking punctuation (comma/period/semicolon/etc.)
+    // so bigrams & trigrams never span across separate clauses or list items.
+    struct SpokenTok {
+        clean: String,
+        breaks_after: bool,
+    }
+
+    let spoken_tokens: Vec<SpokenTok> = raw_transcript
         .split_whitespace()
-        .map(clean_token_edges)
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
+        .filter_map(|raw| {
+            let breaks_after = raw
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?'));
+            let clean = clean_token_edges(raw);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(SpokenTok {
+                    clean: clean.to_string(),
+                    breaks_after,
+                })
+            }
+        })
         .collect();
 
     if spoken_tokens.is_empty() {
@@ -2530,19 +2549,20 @@ pub fn match_screen_terms_detailed(
     let mut seen_probes: HashSet<(String, usize)> = HashSet::new();
 
     for (idx, tok) in spoken_tokens.iter().enumerate() {
-        let lower = tok.to_ascii_lowercase();
-        if tok.chars().count() < 3
+        let w = &tok.clean;
+        let lower = w.to_ascii_lowercase();
+        if w.chars().count() < 3
             || is_function_stopword(&lower)
-            || tok.chars().all(|c| c.is_ascii_digit())
+            || w.chars().all(|c| c.is_ascii_digit())
         {
             continue;
         }
-        let norm = normalize_for_matching(tok);
+        let norm = normalize_for_matching(w);
         if norm.len() >= 3 && seen_probes.insert((norm.clone(), 1)) {
-            let phon = phonetic_key(tok);
+            let phon = phonetic_key(w);
             let voiced = voiced_class_key(&phon);
             probes.push(SpokenProbe {
-                spoken_orig: tok.clone(),
+                spoken_orig: w.clone(),
                 norm,
                 phon,
                 voiced,
@@ -2554,12 +2574,15 @@ pub fn match_screen_terms_detailed(
     }
 
     for (idx, pair) in spoken_tokens.windows(2).enumerate() {
-        let l0 = pair[0].to_ascii_lowercase();
-        let l1 = pair[1].to_ascii_lowercase();
+        if pair[0].breaks_after {
+            continue;
+        }
+        let l0 = pair[0].clean.to_ascii_lowercase();
+        let l1 = pair[1].clean.to_ascii_lowercase();
         if is_function_stopword(&l0) || is_function_stopword(&l1) {
             continue;
         }
-        let orig = format!("{} {}", pair[0], pair[1]);
+        let orig = format!("{} {}", pair[0].clean, pair[1].clean);
         let norm = normalize_for_matching(&orig);
         if norm.len() >= 4 && seen_probes.insert((norm.clone(), 2)) {
             let phon = phonetic_key(&orig);
@@ -2577,14 +2600,17 @@ pub fn match_screen_terms_detailed(
     }
 
     for (idx, tri) in spoken_tokens.windows(3).enumerate() {
-        let l0 = tri[0].to_ascii_lowercase();
-        let l2 = tri[2].to_ascii_lowercase();
+        if tri[0].breaks_after || tri[1].breaks_after {
+            continue;
+        }
+        let l0 = tri[0].clean.to_ascii_lowercase();
+        let l2 = tri[2].clean.to_ascii_lowercase();
         // Allow short connectors like "a" or "of" in the middle (e.g. "sub a base" -> "supabase"),
         // but never start or end a trigram on a pure function stopword.
         if is_function_stopword(&l0) || is_function_stopword(&l2) {
             continue;
         }
-        let orig = format!("{} {} {}", tri[0], tri[1], tri[2]);
+        let orig = format!("{} {} {}", tri[0].clean, tri[1].clean, tri[2].clean);
         if orig.len() > 30 {
             continue;
         }
@@ -2654,90 +2680,88 @@ pub fn match_screen_terms_detailed(
 
     let mut index_corpus = |corpus: &str, in_active: bool| {
         for line in corpus.lines() {
-            let words: Vec<&str> = line
-                .split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '|' | ','
-                                | ';'
-                                | '('
-                                | ')'
-                                | '['
-                                | ']'
-                                | '{'
-                                | '}'
-                                | '"'
-                                | '\''
-                                | '<'
-                                | '>'
-                        )
-                })
-                .map(clean_token_edges)
-                .filter(|w| !w.is_empty() && w.chars().any(char::is_alphabetic))
-                .collect();
+            // Split each line on clause/list separators first so 2-word phrases never glue
+            // unrelated comma-separated tokens (e.g. "wireguard, zustand") together.
+            for clause in line.split(|c: char| {
+                matches!(
+                    c,
+                    '|' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '<' | '>'
+                )
+            }) {
+                let words: Vec<&str> = clause
+                    .split_whitespace()
+                    .map(clean_token_edges)
+                    .filter(|w| !w.is_empty() && w.chars().any(char::is_alphanumeric))
+                    .collect();
 
-            for &w in &words {
-                let char_len = w.chars().count();
-                let lower = w.to_ascii_lowercase();
+                for &w in &words {
+                    let char_len = w.chars().count();
+                    let lower = w.to_ascii_lowercase();
 
-                if (3..=36).contains(&char_len) {
-                    let distinctive = is_distinctive_term(w);
-                    // Skip plain common everyday English words ("break", "updates", "system")
-                    // as standalone rescue targets so they never hijack normal speech.
-                    if distinctive || !is_common_english_word(&lower) {
-                        register_candidate(w, in_active, false);
+                    if (3..=36).contains(&char_len) && w.chars().any(char::is_alphabetic) {
+                        let distinctive = is_distinctive_term(w);
+                        // Skip plain common everyday English words ("break", "updates", "system")
+                        // as standalone rescue targets so they never hijack normal speech.
+                        if distinctive || !is_common_english_word(&lower) {
+                            register_candidate(w, in_active, false);
+                        }
                     }
-                }
 
-                // Also extract sub-tokens from URLs, file paths, mentions, and compound tokens
-                // (e.g. "https://tripo3d.ai/app", "github.com/Axyl07/Mandy", "cachy-os").
-                if w.contains(['/', ':', '=', '?', '&', '-', '_', '.']) {
-                    for seg in w.split(['/', ':', '=', '?', '&', '-', '_', '.']) {
-                        let clean_seg = clean_token_edges(seg);
-                        let seg_len = clean_seg.chars().count();
-                        if (3..=32).contains(&seg_len) && clean_seg.chars().any(char::is_alphabetic)
-                        {
-                            let seg_lower = clean_seg.to_ascii_lowercase();
-                            if seg_lower != "http"
-                                && seg_lower != "https"
-                                && seg_lower != "www"
-                                && seg_lower != "com"
-                                && seg_lower != "org"
-                                && seg_lower != "net"
-                                && (is_distinctive_term(clean_seg)
-                                    || !is_common_english_word(&seg_lower))
+                    // Also extract sub-tokens from URLs, file paths, mentions, and compound tokens
+                    // (e.g. "https://tripo3d.ai/app", "github.com/Axyl07/Mandy", "cachy-os").
+                    if w.contains(['/', ':', '=', '?', '&', '-', '_', '.']) {
+                        for seg in w.split(['/', ':', '=', '?', '&', '-', '_', '.']) {
+                            let clean_seg = clean_token_edges(seg);
+                            let seg_len = clean_seg.chars().count();
+                            if (3..=32).contains(&seg_len)
+                                && clean_seg.chars().any(char::is_alphabetic)
                             {
-                                register_candidate(clean_seg, in_active, false);
+                                let seg_lower = clean_seg.to_ascii_lowercase();
+                                if seg_lower != "http"
+                                    && seg_lower != "https"
+                                    && seg_lower != "www"
+                                    && seg_lower != "com"
+                                    && seg_lower != "org"
+                                    && seg_lower != "net"
+                                    && (is_distinctive_term(clean_seg)
+                                        || !is_common_english_word(&seg_lower))
+                                {
+                                    register_candidate(clean_seg, in_active, false);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Index 2-word phrases where neither word is a pure function stopword AND at least
-            // one word is distinctive OR a non-common domain word (captures "cachy os", "Gemma 3",
-            // "RTX 3070", "T3 Code", "Tripo 3D", "arch linux", etc.).
-            for pair in words.windows(2) {
-                let p0 = pair[0];
-                let p1 = pair[1];
-                let len0 = p0.chars().count();
-                let len1 = p1.chars().count();
-                if len0 < 2 || len1 < 2 || len0 + len1 > 36 {
-                    continue;
-                }
-                let l0 = p0.to_ascii_lowercase();
-                let l1 = p1.to_ascii_lowercase();
-                if is_function_stopword(&l0) || is_function_stopword(&l1) {
-                    continue;
-                }
-                let interesting = is_distinctive_term(p0)
-                    || is_distinctive_term(p1)
-                    || !is_common_english_word(&l0)
-                    || !is_common_english_word(&l1);
-                if interesting {
-                    let phrase = format!("{p0} {p1}");
-                    register_candidate(&phrase, in_active, true);
+                // Index 2-word phrases within the same clause where neither word is a pure
+                // function stopword AND at least one word is distinctive OR a non-common domain
+                // word (captures "cachy os", "Gemma 3", "RTX 3070", "T3 Code", "Tripo 3D").
+                for pair in words.windows(2) {
+                    let p0 = pair[0];
+                    let p1 = pair[1];
+                    let len0 = p0.chars().count();
+                    let len1 = p1.chars().count();
+                    let p1_is_digit = p1.chars().all(|c| c.is_ascii_digit());
+                    if len0 < 2 || (len1 < 2 && !p1_is_digit) || len0 + len1 > 36 {
+                        continue;
+                    }
+                    if !p0.chars().any(char::is_alphabetic) && !p1.chars().any(char::is_alphabetic)
+                    {
+                        continue;
+                    }
+                    let l0 = p0.to_ascii_lowercase();
+                    let l1 = p1.to_ascii_lowercase();
+                    if is_function_stopword(&l0) || is_function_stopword(&l1) {
+                        continue;
+                    }
+                    let interesting = is_distinctive_term(p0)
+                        || is_distinctive_term(p1)
+                        || !is_common_english_word(&l0)
+                        || !is_common_english_word(&l1);
+                    if interesting {
+                        let phrase = format!("{p0} {p1}");
+                        register_candidate(&phrase, in_active, true);
+                    }
                 }
             }
         }
@@ -2948,16 +2972,14 @@ pub fn match_screen_terms_detailed(
         }
     }
 
-    // 4. Resolve overlapping spoken spans cleanly: prefer multi-word spoken spans
-    // ("Cash OS" -> "cachy os") over partial unigrams ("Cash" -> "cachy"), then highest score.
+    // 4. Resolve overlapping spoken spans cleanly: prefer highest score first (multi-word
+    // matches already get a +0.03 bonus so "Cash OS" -> "cachy os" beats bare "Cash" -> "cachy",
+    // while weak trigrams can never shadow exact high-confidence matches).
     raw_matches.sort_by(|a, b| {
-        b.word_count
-            .cmp(&a.word_count)
-            .then_with(|| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.word_count.cmp(&a.word_count))
             .then_with(|| b.screen_term.len().cmp(&a.screen_term.len()))
     });
 
