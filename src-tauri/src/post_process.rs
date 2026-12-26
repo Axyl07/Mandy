@@ -932,6 +932,8 @@ async fn run_stage2_with_continuation(
             // or <context> headers into the output): fall back cleanly instead of pasting garbage.
             if text.contains("Personal Dictionary (always prefer")
                 || text.contains("Personal Dictation (always prefer")
+                || text.contains("Repeated terms on screen (use ONLY")
+                || text.contains("On-screen terms matching spoken words (use ONLY")
                 || text.contains("<context>")
                 || text.contains("</context>")
             {
@@ -1978,6 +1980,50 @@ mod tests {
             context: Some(&ctx),
         };
         assert!(try_short_utterance_fast_path("open tripod now", &settings, &req_ocr).is_none());
+
+        // Short phrase with a contextually suspicious word ("cash") or OOV gibberish ("amarchy")
+        // when those terms repeat on the active screen MUST yield to Stage-2 LLM, while an
+        // unrelated everyday short reply STILL uses the fast path.
+        let discord_ctx = ContextCapture {
+            app_name: "Discord.exe".into(),
+            window_title: "Discord".into(),
+            active_screen_text: Some(
+                "user1: I love cachyos and omarchy\nuser2: cachyos is fast, omarchy too\n".into(),
+            ),
+            ..Default::default()
+        };
+        let req_ctx_cash = PostProcessRequest {
+            raw_transcript: "I installed cash today",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: Some(&discord_ctx),
+        };
+        assert!(
+            try_short_utterance_fast_path("I installed cash today", &settings, &req_ctx_cash)
+                .is_none()
+        );
+        let req_ctx_gibberish = PostProcessRequest {
+            raw_transcript: "try out amarchy now",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: Some(&discord_ctx),
+        };
+        assert!(try_short_utterance_fast_path(
+            "try out amarchy now",
+            &settings,
+            &req_ctx_gibberish
+        )
+        .is_none());
+        let req_ctx_normal = PostProcessRequest {
+            raw_transcript: "sounds good thanks",
+            custom_words: &[],
+            dictionary_mappings: &[],
+            context: Some(&discord_ctx),
+        };
+        assert_eq!(
+            try_short_utterance_fast_path("sounds good thanks", &settings, &req_ctx_normal),
+            Some("Sounds good thanks.".to_string())
+        );
 
         // StyleMode::Raw bypasses LLM and expands snippets directly
         settings.style_mode = StyleMode::Raw;
