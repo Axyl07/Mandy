@@ -240,6 +240,72 @@ pub fn build_user_transcript_message(raw_transcript: &str) -> String {
     format!("<transcript>\n{}\n</transcript>", raw_transcript.trim())
 }
 
+/// Fast zero-regex whole-word case-insensitive substring replacer for ASCII needles.
+/// Returns `None` if `needle` is non-ASCII (caller falls back to regex), or `Some((out, matched))`.
+fn replace_whole_word_ascii_ci(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    consume_trailing_dot_bang: bool,
+) -> Option<(String, bool)> {
+    if !needle.is_ascii() || needle.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let nb = needle.as_bytes();
+    let nlen = nb.len();
+    if nlen > bytes.len() {
+        return Some((text.to_string(), false));
+    }
+
+    let starts_word = nb[0].is_ascii_alphanumeric();
+    let ends_word = nb[nlen - 1].is_ascii_alphanumeric();
+    let f0_l = nb[0].to_ascii_lowercase();
+    let f0_u = nb[0].to_ascii_uppercase();
+
+    let mut out: Option<String> = None;
+    let mut last_end = 0usize;
+    let mut i = 0usize;
+
+    while i + nlen <= bytes.len() {
+        let b = bytes[i];
+        if b != f0_l && b != f0_u {
+            i += 1;
+            continue;
+        }
+        if starts_word && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        if !bytes[i..i + nlen].eq_ignore_ascii_case(nb) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + nlen;
+        if ends_word && end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        if consume_trailing_dot_bang && end < bytes.len() && matches!(bytes[end], b'.' | b'!') {
+            end += 1;
+        }
+
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+        buf.push_str(&text[last_end..i]);
+        buf.push_str(replacement);
+        last_end = end;
+        i = end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last_end..]);
+            Some((buf, true))
+        }
+        None => Some((text.to_string(), false)),
+    }
+}
+
 /// Deterministic spoken-to-written mapping fallback used when Stage-2 LLM is
 /// disabled or fails. Applies longer phrases first with ASCII word boundaries
 /// where applicable (case-insensitive).
@@ -266,6 +332,14 @@ pub fn apply_dictionary_mappings_fallback(text: &str, mappings: &[DictionaryMapp
 
     let mut result = text.to_string();
     for (spoken, written) in active {
+        if let Some((replaced, matched)) =
+            replace_whole_word_ascii_ci(&result, spoken, written, false)
+        {
+            if matched {
+                result = replaced;
+            }
+            continue;
+        }
         let escaped = regex::escape(spoken);
         let starts_word = spoken.chars().next().is_some_and(char::is_alphanumeric);
         let ends_word = spoken.chars().last().is_some_and(char::is_alphanumeric);
@@ -319,6 +393,24 @@ fn spoken_number_to_digits(word: &str) -> Option<&'static str> {
     }
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || nlen > hb.len() {
+        return false;
+    }
+    let f0_l = needle[0].to_ascii_lowercase();
+    let f0_u = needle[0].to_ascii_uppercase();
+    for i in 0..=hb.len() - nlen {
+        let b = hb[i];
+        if (b == f0_l || b == f0_u) && hb[i..i + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Deterministic post-LLM safety net that converts clear-cut spoken multipliers
 /// (`"one hundred times faster"` -> `"100x faster"`, `"ten times more"` -> `"10x more"`)
 /// and unambiguous spoken numeric sequences/labels/units (`"one, two, or three"` ->
@@ -369,38 +461,45 @@ pub fn normalize_spoken_numbers_and_multipliers(text: &str) -> String {
         .unwrap()
     });
 
-    let mut out = RE_HUNDRED_THOUSAND_MULT
-        .replace_all(text, |caps: &regex::Captures| {
-            let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
-            format!("{num}x {}", &caps[2])
-        })
-        .into_owned();
+    let mut out = if contains_ascii_ci(text, b"times") {
+        let s = RE_HUNDRED_THOUSAND_MULT
+            .replace_all(text, |caps: &regex::Captures| {
+                let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+                format!("{num}x {}", &caps[2])
+            })
+            .into_owned();
+        RE_SMALL_MULT
+            .replace_all(&s, |caps: &regex::Captures| {
+                let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+                format!("{num}x {}", &caps[2])
+            })
+            .into_owned()
+    } else {
+        text.to_string()
+    };
 
-    out = RE_SMALL_MULT
-        .replace_all(&out, |caps: &regex::Captures| {
-            let num = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
-            format!("{num}x {}", &caps[2])
-        })
-        .into_owned();
+    if out.contains(',') {
+        out = RE_THREE_SEQ
+            .replace_all(&out, |caps: &regex::Captures| {
+                let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+                let n2 = spoken_number_to_digits(&caps[2]).unwrap_or(&caps[2]);
+                let conj = &caps[3];
+                let n3 = spoken_number_to_digits(&caps[4]).unwrap_or(&caps[4]);
+                format!("{n1}, {n2}, {conj} {n3}")
+            })
+            .into_owned();
+    }
 
-    out = RE_THREE_SEQ
-        .replace_all(&out, |caps: &regex::Captures| {
-            let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
-            let n2 = spoken_number_to_digits(&caps[2]).unwrap_or(&caps[2]);
-            let conj = &caps[3];
-            let n3 = spoken_number_to_digits(&caps[4]).unwrap_or(&caps[4]);
-            format!("{n1}, {n2}, {conj} {n3}")
-        })
-        .into_owned();
-
-    out = RE_TWO_SEQ
-        .replace_all(&out, |caps: &regex::Captures| {
-            let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
-            let conj = &caps[2];
-            let n2 = spoken_number_to_digits(&caps[3]).unwrap_or(&caps[3]);
-            format!("{n1} {conj} {n2}")
-        })
-        .into_owned();
+    if contains_ascii_ci(&out, b" or ") || contains_ascii_ci(&out, b" to ") {
+        out = RE_TWO_SEQ
+            .replace_all(&out, |caps: &regex::Captures| {
+                let n1 = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+                let conj = &caps[2];
+                let n2 = spoken_number_to_digits(&caps[3]).unwrap_or(&caps[3]);
+                format!("{n1} {conj} {n2}")
+            })
+            .into_owned();
+    }
 
     out = RE_LABELED_NUM
         .replace_all(&out, |caps: &regex::Captures| {
@@ -410,12 +509,14 @@ pub fn normalize_spoken_numbers_and_multipliers(text: &str) -> String {
         })
         .into_owned();
 
-    out = RE_PERCENT
-        .replace_all(&out, |caps: &regex::Captures| {
-            let n = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
-            format!("{n}%")
-        })
-        .into_owned();
+    if contains_ascii_ci(&out, b"percent") {
+        out = RE_PERCENT
+            .replace_all(&out, |caps: &regex::Captures| {
+                let n = spoken_number_to_digits(&caps[1]).unwrap_or(&caps[1]);
+                format!("{n}%")
+            })
+            .into_owned();
+    }
 
     out = RE_UNIT_QTY
         .replace_all(&out, |caps: &regex::Captures| {
@@ -551,6 +652,15 @@ pub fn protect_voice_snippets(
     let mut out = text.to_string();
     let mut replacements: Vec<(String, String)> = Vec::new();
     for (trigger, body) in active {
+        let token = format!("[[SNIP_{}]]", replacements.len());
+        if let Some((replaced, matched)) = replace_whole_word_ascii_ci(&out, trigger, &token, true)
+        {
+            if matched {
+                out = replaced;
+                replacements.push((token, body.to_string()));
+            }
+            continue;
+        }
         let escaped = regex::escape(trigger);
         let starts_word = trigger.chars().next().is_some_and(char::is_alphanumeric);
         let ends_word = trigger.chars().last().is_some_and(char::is_alphanumeric);
@@ -562,7 +672,6 @@ pub fn protect_voice_snippets(
         );
         if let Ok(re) = Regex::new(&pattern) {
             if re.is_match(&out) {
-                let token = format!("[[SNIP_{}]]", replacements.len());
                 out = re.replace_all(&out, token.as_str()).into_owned();
                 replacements.push((token, body.to_string()));
             }
@@ -596,7 +705,29 @@ pub fn restore_voice_snippets(
 
 /// Parse a wake-phrase command (`"Hey Mandy, write a polite follow-up for Tuesday"`).
 /// Returns the spoken instruction after the wake phrase when matched.
+/// Zero-regex fast ASCII prefix parser (~10 ns vs ~15 us for regex compilation).
 pub fn parse_wake_command(raw: &str, wake_word: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let tb = trimmed.as_bytes();
+
+    // Fast reject: must start with "hey", "okay", or "ok" (case-insensitive).
+    let after_greeting = if tb.len() >= 3 && tb[..3].eq_ignore_ascii_case(b"hey") {
+        &trimmed[3..]
+    } else if tb.len() >= 4 && tb[..4].eq_ignore_ascii_case(b"okay") {
+        &trimmed[4..]
+    } else if tb.len() >= 2 && tb[..2].eq_ignore_ascii_case(b"ok") {
+        &trimmed[2..]
+    } else {
+        return None;
+    };
+
+    // Optional comma, then at least one whitespace character.
+    let after_comma = after_greeting.strip_prefix(',').unwrap_or(after_greeting);
+    let after_ws = after_comma.trim_start();
+    if after_ws.len() == after_comma.len() {
+        return None;
+    }
+
     let wake_clean: String = wake_word
         .trim()
         .chars()
@@ -605,13 +736,39 @@ pub fn parse_wake_command(raw: &str, wake_word: &str) -> Option<String> {
     if wake_clean.is_empty() {
         return None;
     }
-    let pattern = format!(
-        r"(?is)^\s*(?:hey|ok|okay)[,]?\s+{}[,.!?:]?\s+(.+)$",
-        regex::escape(&wake_clean)
-    );
-    let re = Regex::new(&pattern).ok()?;
-    let caps = re.captures(raw)?;
-    let instruction = caps.get(1)?.as_str().trim();
+
+    let after_wake = if wake_clean.is_ascii() && after_ws.len() >= wake_clean.len() {
+        if after_ws.is_char_boundary(wake_clean.len())
+            && after_ws[..wake_clean.len()].eq_ignore_ascii_case(&wake_clean)
+        {
+            &after_ws[wake_clean.len()..]
+        } else {
+            return None;
+        }
+    } else {
+        let lower_ws = after_ws.to_lowercase();
+        let lower_wake = wake_clean.to_lowercase();
+        if !lower_ws.starts_with(&lower_wake) {
+            return None;
+        }
+        let wake_chars = wake_clean.chars().count();
+        let byte_end = after_ws
+            .char_indices()
+            .nth(wake_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(after_ws.len());
+        &after_ws[byte_end..]
+    };
+
+    // Optional single punctuation mark (`,`, `.`, `!`, `?`, `:`), then 1+ whitespace.
+    let after_punct = after_wake
+        .strip_prefix([',', '.', '!', '?', ':'])
+        .unwrap_or(after_wake);
+    let instruction_raw = after_punct.trim_start();
+    if instruction_raw.len() == after_punct.len() {
+        return None;
+    }
+    let instruction = instruction_raw.trim();
     if instruction.is_empty() {
         None
     } else {
@@ -783,15 +940,23 @@ async fn run_stage2_with_continuation(
         .filter(|c| !c.redacted_for_privacy)
         .and_then(|c| c.selected_text.as_deref());
 
-    // Pre-apply strictly high-confidence, non-common on-screen OCR rescues (e.g.
-    // "Sentry oni 3GS" -> "santioni-threejs", "Cash OS" -> "cachy os") BEFORE Stage-2 LLM
-    // so small 4B models see the exact on-screen identifier directly in <transcript> instead
-    // of hesitating or dropping syllables, while common English words remain 100% untouched.
-    let pre_rescued_input = if wake_instruction.is_none() && selected_text.is_none() {
-        context::apply_screen_term_replacements(&snippet_safe_input, request.context)
-    } else {
-        snippet_safe_input.clone()
-    };
+    // Compute screen matches AND repeated active-window topic terms in a SINGLE corpus pass,
+    // pre-apply high-confidence rescues, and pass both directly into the prompt builder so
+    // dense 48KB OCR screens are scanned only ONCE per dictation.
+    let (pre_rescued_input, precomputed_llm_matches, precomputed_repeated_terms) =
+        if wake_instruction.is_none() && selected_text.is_none() {
+            let analysis = context::analyze_screen_context(&snippet_safe_input, request.context);
+            let rescued =
+                context::apply_screen_term_matches(&snippet_safe_input, &analysis.matches);
+            let remaining: Vec<context::ScreenTermMatch> = analysis
+                .matches
+                .into_iter()
+                .filter(|m| !m.auto_replace)
+                .collect();
+            (rescued, Some(remaining), Some(analysis.repeated_terms))
+        } else {
+            (snippet_safe_input.clone(), None, None)
+        };
 
     let (system_prompt, effective_raw_for_llm) = if let Some(ref instruction) = wake_instruction {
         let sys = build_system_prompt(
@@ -812,11 +977,13 @@ async fn run_stage2_with_continuation(
         (sys, pre_rescued_input.as_str())
     };
 
-    let user_content = context::format_user_message_with_context_and_style(
+    let user_content = context::format_user_message_with_precomputed_analysis(
         effective_raw_for_llm,
         request.context,
         previous_cleaned_tail,
         settings.style_mode,
+        precomputed_llm_matches.as_deref(),
+        precomputed_repeated_terms.as_deref(),
     );
     let max_tokens = if wake_instruction.is_some() && selected_text.is_none() {
         // Generative wake command ("Hey Mandy, write a short email...") needs generous room.

@@ -5,8 +5,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rusqlite_migration::{MigrationDefinitionError, Migrations, M};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use tauri::AppHandle;
 use tauri_specta::Event;
 
@@ -101,7 +103,7 @@ pub struct HistoryEntry {
 pub struct HistoryManager {
     app_handle: AppHandle,
     recordings_dir: PathBuf,
-    db_path: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 /// A transcription's language as its two columns.
@@ -125,26 +127,33 @@ impl HistoryManager {
             debug!("Created recordings directory: {:?}", recordings_dir);
         }
 
-        let manager = Self {
+        let conn = Self::init_database(&db_path)?;
+
+        Ok(Self {
             app_handle: app_handle.clone(),
             recordings_dir,
-            db_path,
-        };
-
-        // Initialize database and run migrations synchronously
-        manager.init_database()?;
-
-        Ok(manager)
+            conn: Mutex::new(conn),
+        })
     }
 
-    fn init_database(&self) -> Result<()> {
-        info!("Initializing database at {:?}", self.db_path);
+    fn init_database(db_path: &std::path::Path) -> Result<Connection> {
+        info!("Initializing database at {:?}", db_path);
 
-        let mut conn = Connection::open(&self.db_path)?;
+        let mut conn = Connection::open(db_path)?;
+
+        // Configure WAL + tuned pragmas once on the persistent connection so every
+        // dictation insert/cleanup/read avoids reopening SQLite and rollback fsyncs.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             PRAGMA busy_timeout = 5000;",
+        )?;
 
         // Handle migration from tauri-plugin-sql to rusqlite_migration
         // tauri-plugin-sql used _sqlx_migrations table, rusqlite_migration uses user_version pragma
-        self.migrate_from_tauri_plugin_sql(&conn)?;
+        Self::migrate_from_tauri_plugin_sql(&conn)?;
 
         // Validate migrations in debug builds
         #[cfg(debug_assertions)]
@@ -171,7 +180,7 @@ impl HistoryManager {
             debug!("Database already at latest version {}", version_after);
         }
 
-        Ok(())
+        Ok(conn)
     }
 
     /// Bring the schema up to date. A newer Handy's database opens as is:
@@ -187,7 +196,7 @@ impl HistoryManager {
         }
 
         // Not a migration: a higher user_version makes released builds refuse
-        // the database, while an extra nullable column is invisible to them.
+        // the database, while an extra nullable column or index is invisible to them.
         for column in ADDED_COLUMNS {
             if !Self::has_column(conn, column)? {
                 conn.execute(
@@ -197,6 +206,13 @@ impl HistoryManager {
                 info!("Added the {column} column to transcription history");
             }
         }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_history_timestamp
+                ON transcription_history (timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_history_retention
+                ON transcription_history (saved, source_name, timestamp DESC);",
+        )?;
 
         Ok(())
     }
@@ -213,7 +229,7 @@ impl HistoryManager {
     /// tauri-plugin-sql used a _sqlx_migrations table, while rusqlite_migration uses
     /// SQLite's user_version pragma. This function checks if the old system was in use
     /// and sets the user_version accordingly so migrations don't re-run.
-    fn migrate_from_tauri_plugin_sql(&self, conn: &Connection) -> Result<()> {
+    fn migrate_from_tauri_plugin_sql(conn: &Connection) -> Result<()> {
         // Check if the old _sqlx_migrations table exists
         let has_sqlx_migrations: bool = conn
             .query_row(
@@ -266,8 +282,8 @@ impl HistoryManager {
         Ok(())
     }
 
-    fn get_connection(&self) -> Result<Connection> {
-        Ok(Connection::open(&self.db_path)?)
+    fn get_connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        Ok(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn map_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
@@ -472,17 +488,21 @@ impl HistoryManager {
             return Ok(0);
         }
 
-        let conn = self.get_connection()?;
+        {
+            let conn = self.get_connection()?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("DELETE FROM transcription_history WHERE id = ?1")?;
+                for (id, _) in entries {
+                    stmt.execute(params![id])?;
+                }
+            }
+            tx.commit()?;
+        }
+
         let mut deleted_count = 0;
-
-        for (id, file_name) in entries {
-            // Delete database entry
-            conn.execute(
-                "DELETE FROM transcription_history WHERE id = ?1",
-                params![id],
-            )?;
-
-            // Delete WAV file
+        for (_, file_name) in entries {
             let file_path = self.recordings_dir.join(file_name);
             if file_path.exists() {
                 if let Err(e) = fs::remove_file(&file_path) {
@@ -498,27 +518,28 @@ impl HistoryManager {
     }
 
     fn cleanup_by_count(&self, limit: usize) -> Result<()> {
-        let conn = self.get_connection()?;
+        let entries_to_delete: Vec<(i64, String)> = {
+            let conn = self.get_connection()?;
+            // Unsaved dictations past `limit`, newest first. Using LIMIT -1 OFFSET ?1
+            // avoids loading retained rows into Rust memory on every dictation.
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, file_name FROM transcription_history
+                 WHERE saved = 0 AND source_name IS NULL
+                 ORDER BY timestamp DESC
+                 LIMIT -1 OFFSET ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut to_del = Vec::new();
+            for row in rows {
+                to_del.push(row?);
+            }
+            to_del
+        };
 
-        // Unsaved dictations, newest first. Transcribed files are only ever
-        // deleted explicitly, and don't count toward the limit.
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source_name IS NULL ORDER BY timestamp DESC"
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>("id")?, row.get::<_, String>("file_name")?))
-        })?;
-
-        let mut entries: Vec<(i64, String)> = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
-
-        if entries.len() > limit {
-            let entries_to_delete = &entries[limit..];
-            let deleted_count = self.delete_entries_and_files(entries_to_delete)?;
-
+        if !entries_to_delete.is_empty() {
+            let deleted_count = self.delete_entries_and_files(&entries_to_delete)?;
             if deleted_count > 0 {
                 debug!("Cleaned up {} old history entries by count", deleted_count);
             }
@@ -531,8 +552,6 @@ impl HistoryManager {
         &self,
         retention_period: crate::settings::RecordingRetentionPeriod,
     ) -> Result<()> {
-        let conn = self.get_connection()?;
-
         // Calculate cutoff timestamp (current time minus retention period)
         let now = Utc::now().timestamp();
         let cutoff_timestamp = match retention_period {
@@ -542,20 +561,23 @@ impl HistoryManager {
             _ => unreachable!("Should not reach here"),
         };
 
-        // Unsaved dictations older than the cutoff; transcribed files are only
-        // ever deleted explicitly.
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source_name IS NULL AND timestamp < ?1",
-        )?;
-
-        let rows = stmt.query_map(params![cutoff_timestamp], |row| {
-            Ok((row.get::<_, i64>("id")?, row.get::<_, String>("file_name")?))
-        })?;
-
-        let mut entries_to_delete: Vec<(i64, String)> = Vec::new();
-        for row in rows {
-            entries_to_delete.push(row?);
-        }
+        let entries_to_delete: Vec<(i64, String)> = {
+            let conn = self.get_connection()?;
+            // Unsaved dictations older than the cutoff; transcribed files are only
+            // ever deleted explicitly.
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, file_name FROM transcription_history
+                 WHERE saved = 0 AND source_name IS NULL AND timestamp < ?1",
+            )?;
+            let rows = stmt.query_map(params![cutoff_timestamp], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut to_del = Vec::new();
+            for row in rows {
+                to_del.push(row?);
+            }
+            to_del
+        };
 
         let deleted_count = self.delete_entries_and_files(&entries_to_delete)?;
 
@@ -631,7 +653,6 @@ impl HistoryManager {
     pub fn get_dictation_stats(&self) -> Result<DictationStats> {
         use chrono::{Datelike, TimeZone};
 
-        let conn = self.get_connection()?;
         let now_local = Local::now();
         let today_start = Local
             .with_ymd_and_hms(
@@ -648,9 +669,24 @@ impl HistoryManager {
         let days_since_mon = i64::from(now_local.weekday().num_days_from_monday());
         let week_start = today_start - days_since_mon * 86_400;
 
-        let mut stmt = conn.prepare(
-            "SELECT timestamp, file_name, transcription_text, post_processed_text, source_name
-             FROM transcription_history",
+        // Read existing WAV file sizes once with a single directory scan instead of
+        // issuing a `stat()` syscall for every historical row (most of which were pruned).
+        let mut wav_sizes: HashMap<String, u64> = HashMap::new();
+        if let Ok(entries) = fs::read_dir(&self.recordings_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        wav_sizes.insert(name.to_string(), meta.len());
+                    }
+                }
+            }
+        }
+
+        let conn = self.get_connection()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT timestamp, file_name, transcription_text, post_processed_text
+             FROM transcription_history
+             WHERE source_name IS NULL",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -658,7 +694,6 @@ impl HistoryManager {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
             ))
         })?;
 
@@ -672,11 +707,7 @@ impl HistoryManager {
         let mut timed_secs = 0.0_f64;
 
         for row in rows {
-            let (ts, file_name, raw_text, pp_text, source_name) = row?;
-            // Skip imported file transcriptions from live dictation metrics.
-            if source_name.is_some() {
-                continue;
-            }
+            let (ts, file_name, raw_text, pp_text) = row?;
             let final_text = pp_text.as_deref().unwrap_or(raw_text.as_str());
             let wc = final_text.split_whitespace().count() as u64;
             words_all_time = words_all_time.saturating_add(wc);
@@ -693,10 +724,8 @@ impl HistoryManager {
 
             // Estimate recording duration from 16kHz 16-bit mono WAV size (32,000 B/s)
             // when the audio file is still retained on disk.
-            if !file_name.is_empty() && wc > 0 {
-                let path = self.recordings_dir.join(&file_name);
-                if let Ok(meta) = fs::metadata(path) {
-                    let bytes = meta.len();
+            if wc > 0 {
+                if let Some(&bytes) = wav_sizes.get(&file_name) {
                     if bytes > 44 {
                         let secs = (bytes - 44) as f64 / 32_000.0;
                         if (0.5..=1800.0).contains(&secs) {
@@ -818,25 +847,30 @@ impl HistoryManager {
     }
 
     pub async fn delete_entry(&self, id: i64) -> Result<()> {
-        let conn = self.get_connection()?;
+        let file_name: Option<String> = {
+            let conn = self.get_connection()?;
+            let name = conn
+                .query_row(
+                    "SELECT file_name FROM transcription_history WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            conn.execute(
+                "DELETE FROM transcription_history WHERE id = ?1",
+                params![id],
+            )?;
+            name
+        };
 
-        // Get the entry to find the file name
-        if let Some(entry) = self.get_entry_by_id(id).await? {
-            // Delete the audio file first
-            let file_path = self.get_audio_file_path(&entry.file_name);
+        if let Some(file_name) = file_name {
+            let file_path = self.get_audio_file_path(&file_name);
             if file_path.exists() {
                 if let Err(e) = fs::remove_file(&file_path) {
-                    error!("Failed to delete audio file {}: {}", entry.file_name, e);
-                    // Continue with database deletion even if file deletion fails
+                    error!("Failed to delete audio file {}: {}", file_name, e);
                 }
             }
         }
-
-        // Delete from database
-        conn.execute(
-            "DELETE FROM transcription_history WHERE id = ?1",
-            params![id],
-        )?;
 
         debug!("Deleted history entry with id: {}", id);
 

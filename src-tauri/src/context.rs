@@ -14,9 +14,11 @@
 //!   incognito/InPrivate windows), and terminals (never sent synthetic Ctrl+C / Cmd+C).
 
 use crate::settings::{AppCategory, ContextConfig, StyleMode, ToneStyle};
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -639,36 +641,90 @@ pub struct ScreenTermMatch {
 
 /// Build the deduplicated active-window text corpus without double-counting lines
 /// when `active_screen_text` already includes `window_title` and/or `screen_context`.
-fn build_active_corpus(ctx: &ContextCapture) -> String {
-    let mut parts: Vec<String> = Vec::new();
+/// Zero-copy (`Cow::Borrowed`) in the common case where `active_screen_text` already
+/// contains both `window_title` and `screen_context`.
+fn build_active_corpus<'a>(ctx: &'a ContextCapture) -> Cow<'a, str> {
     if let Some(ref active) = ctx.active_screen_text {
-        let trimmed = active.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
-        }
-    }
-    let existing = parts.join("\n");
-    let wt = ctx.window_title.trim();
-    if !wt.is_empty() && !existing.contains(wt) {
-        parts.push(wt.to_string());
-    }
-    if let Some(ref s) = ctx.screen_context {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            let joined_now = parts.join("\n");
-            if joined_now.is_empty() {
-                parts.push(trimmed.to_string());
-            } else {
-                for seg in trimmed.split(" | ").flat_map(|chunk| chunk.lines()) {
-                    let seg_t = seg.trim();
-                    if !seg_t.is_empty() && !joined_now.contains(seg_t) {
-                        parts.push(seg_t.to_string());
+        let active_t = active.trim();
+        if !active_t.is_empty() {
+            let wt = ctx.window_title.trim();
+            let need_wt = !wt.is_empty() && !active_t.contains(wt);
+            let mut extra_segs: Vec<&str> = Vec::new();
+            if let Some(ref s) = ctx.screen_context {
+                let st = s.trim();
+                if !st.is_empty() && !active_t.contains(st) {
+                    for seg in st.split(" | ").flat_map(|chunk| chunk.lines()) {
+                        let seg_t = seg.trim();
+                        if !seg_t.is_empty() && !active_t.contains(seg_t) {
+                            extra_segs.push(seg_t);
+                        }
                     }
                 }
             }
+            if !need_wt && extra_segs.is_empty() {
+                return Cow::Borrowed(active_t);
+            }
+            let mut owned = String::with_capacity(active_t.len() + wt.len() + 128);
+            owned.push_str(active_t);
+            if need_wt {
+                owned.push('\n');
+                owned.push_str(wt);
+            }
+            for seg in extra_segs {
+                owned.push('\n');
+                owned.push_str(seg);
+            }
+            return Cow::Owned(owned);
         }
     }
-    parts.join("\n")
+
+    let wt = ctx.window_title.trim();
+    let sc = ctx.screen_context.as_deref().map(str::trim).unwrap_or("");
+    match (wt.is_empty(), sc.is_empty()) {
+        (true, true) => Cow::Borrowed(""),
+        (false, true) => Cow::Borrowed(wt),
+        (true, false) => Cow::Borrowed(sc),
+        (false, false) => {
+            if sc.contains(wt) {
+                Cow::Borrowed(sc)
+            } else {
+                let mut owned = String::with_capacity(wt.len() + 1 + sc.len());
+                owned.push_str(wt);
+                owned.push('\n');
+                owned.push_str(sc);
+                Cow::Owned(owned)
+            }
+        }
+    }
+}
+
+/// Combined single-pass OCR screen analysis result containing both direct phonetic
+/// matches (`spoken -> screen_term`) and top repeated (`>= 2`) active-window topic terms
+/// for Stage-2 LLM contextual nonsense rescue.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenContextAnalysis {
+    pub matches: Vec<ScreenTermMatch>,
+    pub repeated_terms: Vec<String>,
+}
+
+/// Analyze `context` in a SINGLE corpus pass to produce both direct [`ScreenTermMatch`]es
+/// and top repeated active-window terms, avoiding scanning 48KB screens twice per dictation.
+pub fn analyze_screen_context(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+) -> ScreenContextAnalysis {
+    let Some(ctx) = context else {
+        return ScreenContextAnalysis::default();
+    };
+    if ctx.redacted_for_privacy {
+        return ScreenContextAnalysis::default();
+    }
+    let active_corpus = build_active_corpus(ctx);
+    let full_corpus = ctx.full_screen_text.as_deref().unwrap_or("");
+    if active_corpus.is_empty() && full_corpus.is_empty() {
+        return ScreenContextAnalysis::default();
+    }
+    match_screen_terms_and_repeated(raw_transcript, &active_corpus, full_corpus)
 }
 
 /// Extract detailed `(spoken -> on-screen term)` matches from a [`ContextCapture`].
@@ -752,6 +808,105 @@ pub fn apply_screen_term_replacements(text: &str, context: Option<&ContextCaptur
     apply_screen_term_matches(text, &matches)
 }
 
+/// Fast zero-regex whole-word case-insensitive phrase replacer for ASCII phrases
+/// (supports arbitrary whitespace between words in multi-word phrases like `"Cash   OS"`).
+fn replace_phrase_whole_word_ascii(
+    text: &str,
+    spoken: &str,
+    replacement: &str,
+    distinctive_repl: bool,
+) -> Option<String> {
+    let words: Vec<&[u8]> = spoken.split_whitespace().map(str::as_bytes).collect();
+    if words.is_empty() || !spoken.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let starts_word = words[0][0].is_ascii_alphanumeric();
+    let ends_word = words[words.len() - 1]
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let first_word = words[0];
+    let first_len = first_word.len();
+    if first_len == 0 || first_len > len {
+        return Some(text.to_string());
+    }
+    let f0_lower = first_word[0].to_ascii_lowercase();
+    let f0_upper = first_word[0].to_ascii_uppercase();
+
+    let mut rebuilt: Option<String> = None;
+    let mut last_end = 0usize;
+    let mut i = 0usize;
+
+    while i + first_len <= len {
+        let b = bytes[i];
+        if b != f0_lower && b != f0_upper {
+            i += 1;
+            continue;
+        }
+        if starts_word && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        if !bytes[i..i + first_len].eq_ignore_ascii_case(first_word) {
+            i += 1;
+            continue;
+        }
+
+        // Match any remaining words separated by 1+ ASCII whitespace characters.
+        let mut cursor = i + first_len;
+        let mut matched_all = true;
+        for &w in &words[1..] {
+            let ws_start = cursor;
+            while cursor < len && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor == ws_start
+                || cursor + w.len() > len
+                || !bytes[cursor..cursor + w.len()].eq_ignore_ascii_case(w)
+            {
+                matched_all = false;
+                break;
+            }
+            cursor += w.len();
+        }
+        if !matched_all {
+            i += 1;
+            continue;
+        }
+        if ends_word && cursor < len && bytes[cursor].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+
+        let buf = rebuilt.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+        buf.push_str(&text[last_end..i]);
+        let prefix = text[..i].trim_end();
+        let at_sentence_start = prefix.is_empty() || prefix.ends_with(['.', '!', '?', '\n']);
+        let matched_starts_upper = bytes[i].is_ascii_uppercase();
+
+        if !distinctive_repl && at_sentence_start && matched_starts_upper {
+            let mut chars = replacement.chars();
+            if let Some(first) = chars.next() {
+                buf.extend(first.to_uppercase());
+                buf.push_str(chars.as_str());
+            }
+        } else {
+            buf.push_str(replacement);
+        }
+        last_end = cursor;
+        i = cursor;
+    }
+
+    match rebuilt {
+        Some(mut buf) => {
+            buf.push_str(&text[last_end..]);
+            Some(buf)
+        }
+        None => Some(text.to_string()),
+    }
+}
+
 /// Apply a pre-computed slice of [`ScreenTermMatch`]es (using only `auto_replace == true`
 /// entries) to `text` with whole-word boundaries and sentence-start casing preservation.
 pub fn apply_screen_term_matches(text: &str, matches: &[ScreenTermMatch]) -> String {
@@ -780,7 +935,15 @@ pub fn apply_screen_term_matches(text: &str, matches: &[ScreenTermMatch]) -> Str
             continue;
         }
 
-        // Build a flexible whitespace-tolerant whole-word regex for the spoken span.
+        let distinctive_repl = is_distinctive_term(replacement);
+        if let Some(fast_out) =
+            replace_phrase_whole_word_ascii(&out, spoken, replacement, distinctive_repl)
+        {
+            out = fast_out;
+            continue;
+        }
+
+        // Unicode fallback regex for non-ASCII spoken spans.
         let parts: Vec<String> = spoken.split_whitespace().map(regex::escape).collect();
         if parts.is_empty() {
             continue;
@@ -804,7 +967,6 @@ pub fn apply_screen_term_matches(text: &str, matches: &[ScreenTermMatch]) -> Str
             continue;
         };
 
-        let distinctive_repl = is_distinctive_term(replacement);
         let mut rebuilt = String::with_capacity(out.len());
         let mut last_end = 0usize;
         let mut changed = false;
@@ -822,7 +984,7 @@ pub fn apply_screen_term_matches(text: &str, matches: &[ScreenTermMatch]) -> Str
             if !distinctive_repl && at_sentence_start && matched_starts_upper {
                 let mut chars = replacement.chars();
                 if let Some(first) = chars.next() {
-                    rebuilt.push_str(&first.to_uppercase().to_string());
+                    rebuilt.extend(first.to_uppercase());
                     rebuilt.push_str(chars.as_str());
                 }
             } else {
@@ -865,6 +1027,45 @@ pub fn format_user_message_with_context_and_style(
     previous_cleaned_tail: Option<&str>,
     style_mode: StyleMode,
 ) -> String {
+    format_user_message_with_precomputed_matches(
+        raw_transcript,
+        context,
+        previous_cleaned_tail,
+        style_mode,
+        None,
+    )
+}
+
+/// Same as [`format_user_message_with_context_and_style`], accepting precomputed
+/// [`ScreenTermMatch`]es and optional precomputed repeated active-window terms
+/// so dense 48KB OCR screens are scanned only ONCE per dictation.
+pub fn format_user_message_with_precomputed_matches(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+    previous_cleaned_tail: Option<&str>,
+    style_mode: StyleMode,
+    precomputed_matches: Option<&[ScreenTermMatch]>,
+) -> String {
+    format_user_message_with_precomputed_analysis(
+        raw_transcript,
+        context,
+        previous_cleaned_tail,
+        style_mode,
+        precomputed_matches,
+        None,
+    )
+}
+
+/// Same as [`format_user_message_with_precomputed_matches`], also accepting precomputed
+/// repeated active-screen terms from [`analyze_screen_context`].
+pub fn format_user_message_with_precomputed_analysis(
+    raw_transcript: &str,
+    context: Option<&ContextCapture>,
+    previous_cleaned_tail: Option<&str>,
+    style_mode: StyleMode,
+    precomputed_matches: Option<&[ScreenTermMatch]>,
+    precomputed_repeated_terms: Option<&[String]>,
+) -> String {
     let mut out = String::new();
     let mut lines: Vec<String> = Vec::new();
     let mut selected_block: Option<String> = None;
@@ -900,7 +1101,32 @@ pub fn format_user_message_with_context_and_style(
                 }
             }
 
-            let detailed_matches = match_screen_terms_for_context(raw_transcript, Some(ctx));
+            let owned_analysis;
+            let (detailed_matches, repeated_terms): (&[ScreenTermMatch], Vec<String>) =
+                match (precomputed_matches, precomputed_repeated_terms) {
+                    (Some(m), Some(r)) => (m, r.to_vec()),
+                    (Some(m), None) => (
+                        m,
+                        extract_repeated_active_screen_terms(raw_transcript, Some(ctx), m),
+                    ),
+                    (None, Some(r)) => {
+                        owned_analysis = ScreenContextAnalysis {
+                            matches: match_screen_terms_for_context(raw_transcript, Some(ctx)),
+                            repeated_terms: r.to_vec(),
+                        };
+                        (
+                            &owned_analysis.matches,
+                            owned_analysis.repeated_terms.clone(),
+                        )
+                    }
+                    (None, None) => {
+                        owned_analysis = analyze_screen_context(raw_transcript, Some(ctx));
+                        (
+                            &owned_analysis.matches,
+                            owned_analysis.repeated_terms.clone(),
+                        )
+                    }
+                };
             let matched_terms: Vec<String> = detailed_matches
                 .iter()
                 .map(|m| m.screen_term.clone())
@@ -920,8 +1146,6 @@ pub fn format_user_message_with_context_and_style(
                 ));
             }
 
-            let repeated_terms =
-                extract_repeated_active_screen_terms(raw_transcript, Some(ctx), &detailed_matches);
             if !repeated_terms.is_empty() {
                 // Compact non-bulleted list of non-common terms that appear multiple times in
                 // the active window so the LLM can rescue gibberish or contextually nonsensical
@@ -2429,32 +2653,68 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "zone",
 ];
 
-fn is_function_stopword(lower: &str) -> bool {
-    FUNCTION_STOPWORDS.contains(&lower)
+static FUNCTION_STOPWORD_SET: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| FUNCTION_STOPWORDS.iter().copied().collect());
+
+static COMMON_ENGLISH_WORD_SET: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| COMMON_ENGLISH_WORDS.iter().copied().collect());
+
+static REPEATED_SCREEN_NOISE_SET: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| REPEATED_SCREEN_NOISE.iter().copied().collect());
+
+/// Stack-allocated ASCII lowercase helper for hot corpus loops (zero heap allocations
+/// for tokens up to 64 bytes).
+#[inline]
+fn to_ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > buf.len() || !s.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    // SAFETY: all bytes are valid ASCII.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) })
 }
 
+#[inline]
+fn is_function_stopword(lower: &str) -> bool {
+    FUNCTION_STOPWORD_SET.contains(lower)
+}
+
+#[inline]
 fn is_common_english_word(lower: &str) -> bool {
-    if is_function_stopword(lower) || COMMON_ENGLISH_WORDS.contains(&lower) {
+    if FUNCTION_STOPWORD_SET.contains(lower) || COMMON_ENGLISH_WORD_SET.contains(lower) {
         return true;
     }
     // Lightweight inflection check for regular English plurals, past/participle, and adverbs
     // (e.g. "builds", "clearly", "attaches", "causing", "randomly", "screenshots") without
     // ever matching domain/brand names like "cachy", "cachyos", "ryoku", "nixos", or "zustand".
-    if lower.len() >= 5 {
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 5 && bytes.len() <= 63 && lower.is_ascii() {
+        let mut stack_buf = [0u8; 64];
         if let Some(stem) = lower.strip_suffix("ies") {
-            let y_form = format!("{stem}y");
-            if COMMON_ENGLISH_WORDS.contains(&y_form.as_str()) {
+            let sb = stem.as_bytes();
+            stack_buf[..sb.len()].copy_from_slice(sb);
+            stack_buf[sb.len()] = b'y';
+            // SAFETY: ASCII bytes.
+            let y_form = unsafe { std::str::from_utf8_unchecked(&stack_buf[..=sb.len()]) };
+            if COMMON_ENGLISH_WORD_SET.contains(y_form) {
                 return true;
             }
         }
         for suffix in ["ing", "ed", "es", "ly", "er", "s", "d"] {
             if let Some(stem) = lower.strip_suffix(suffix) {
-                if stem.len() >= 4 && COMMON_ENGLISH_WORDS.contains(&stem) {
+                if stem.len() >= 4 && COMMON_ENGLISH_WORD_SET.contains(stem) {
                     return true;
                 }
-                if matches!(suffix, "ing" | "ed" | "er") {
-                    let e_form = format!("{stem}e");
-                    if stem.len() >= 3 && COMMON_ENGLISH_WORDS.contains(&e_form.as_str()) {
+                if matches!(suffix, "ing" | "ed" | "er") && stem.len() >= 3 {
+                    let sb = stem.as_bytes();
+                    stack_buf[..sb.len()].copy_from_slice(sb);
+                    stack_buf[sb.len()] = b'e';
+                    // SAFETY: ASCII bytes.
+                    let e_form = unsafe { std::str::from_utf8_unchecked(&stack_buf[..=sb.len()]) };
+                    if COMMON_ENGLISH_WORD_SET.contains(e_form) {
                         return true;
                     }
                 }
@@ -2464,18 +2724,19 @@ fn is_common_english_word(lower: &str) -> bool {
     false
 }
 
-fn spoken_digit_word_to_char(word: &str) -> Option<&'static str> {
+#[inline]
+fn spoken_digit_word_to_byte(word: &[u8]) -> Option<u8> {
     match word {
-        "zero" => Some("0"),
-        "one" => Some("1"),
-        "two" => Some("2"),
-        "three" => Some("3"),
-        "four" => Some("4"),
-        "five" => Some("5"),
-        "six" => Some("6"),
-        "seven" => Some("7"),
-        "eight" => Some("8"),
-        "nine" => Some("9"),
+        b"zero" => Some(b'0'),
+        b"one" => Some(b'1'),
+        b"two" => Some(b'2'),
+        b"three" => Some(b'3'),
+        b"four" => Some(b'4'),
+        b"five" => Some(b'5'),
+        b"six" => Some(b'6'),
+        b"seven" => Some(b'7'),
+        b"eight" => Some(b'8'),
+        b"nine" => Some(b'9'),
         _ => None,
     }
 }
@@ -2483,31 +2744,358 @@ fn spoken_digit_word_to_char(word: &str) -> Option<&'static str> {
 /// Normalize text into ASCII lowercase alphanumerics with per-word spoken digits
 /// converted (`"jama three"` -> `"jama3"`, `"phone"` -> `"phone"`) and leet-speak
 /// `'0'` between letters mapped to `'o'` (`"Neur0map"` -> `"neuromap"`).
+/// Single-pass zero-intermediate-allocation implementation.
 fn normalize_for_matching(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for word in input.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if word.is_empty() {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut stack_word = [0u8; 64];
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let wlen = i - start;
+        if wlen == 0 {
             continue;
         }
-        let lower = word.to_ascii_lowercase();
-        if let Some(d) = spoken_digit_word_to_char(&lower) {
-            out.push_str(d);
+
+        // Fast stack path for words <= 64 bytes (99.99% of tokens).
+        let word_slice: &[u8] = if wlen <= stack_word.len() {
+            for (dst, &src) in stack_word[..wlen].iter_mut().zip(&bytes[start..i]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &stack_word[..wlen]
+        } else {
+            // Rare ultra-long alphanumeric token fallback.
+            let lower_owned = input[start..i].to_ascii_lowercase().replace("three", "3");
+            let lb = lower_owned.as_bytes();
+            for j in 0..lb.len() {
+                if lb[j] == b'0'
+                    && j > 0
+                    && j + 1 < lb.len()
+                    && lb[j - 1].is_ascii_alphabetic()
+                    && lb[j + 1].is_ascii_alphabetic()
+                {
+                    out.push('o');
+                } else {
+                    out.push(lb[j] as char);
+                }
+            }
+            continue;
+        };
+
+        if let Some(d) = spoken_digit_word_to_byte(word_slice) {
+            out.push(d as char);
             continue;
         }
-        // Normalize unambiguous embedded "three" inside tech identifiers (e.g. "threejs" -> "3js",
-        // "santioni-threejs" -> "santioni3js", "webthree" -> "web3").
-        let lower = lower.replace("three", "3");
-        let chars: Vec<char> = lower.chars().collect();
-        for (i, &ch) in chars.iter().enumerate() {
-            if ch == '0'
-                && i > 0
-                && i + 1 < chars.len()
-                && chars[i - 1].is_ascii_alphabetic()
-                && chars[i + 1].is_ascii_alphabetic()
+
+        // Single-pass emit: replace embedded "three" -> '3' and leet '0' between letters -> 'o'.
+        let mut j = 0usize;
+        while j < word_slice.len() {
+            if j + 5 <= word_slice.len() && &word_slice[j..j + 5] == b"three" {
+                out.push('3');
+                j += 5;
+                continue;
+            }
+            let b = word_slice[j];
+            if b == b'0'
+                && j > 0
+                && j + 1 < word_slice.len()
+                && word_slice[j - 1].is_ascii_alphabetic()
+                && word_slice[j + 1].is_ascii_alphabetic()
             {
                 out.push('o');
             } else {
-                out.push(ch);
+                out.push(b as char);
+            }
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Single-pass stack-buffered phonetic transducer from an already-normalized ASCII
+/// string (`<= 64` bytes). Returns `None` only for rare tokens longer than 64 bytes.
+fn phonetic_key_from_norm_buf<'a>(lower: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let bytes = lower.as_bytes();
+    if bytes.is_empty() {
+        return Some("");
+    }
+    if bytes.len() > 48 || !lower.is_ascii() {
+        return None;
+    }
+
+    let mut out_len = 0usize;
+    let mut prev: u8 = 0;
+
+    let mut emit = |b: u8| {
+        if out_len == 0 {
+            buf[0] = b;
+            out_len = 1;
+            prev = b;
+            return;
+        }
+        let is_vowel = matches!(b, b'a' | b'e' | b'i' | b'o' | b'u');
+        if is_vowel || b == b'h' {
+            return;
+        }
+        if prev != b && out_len < buf.len() {
+            buf[out_len] = b;
+            out_len += 1;
+            prev = b;
+        }
+    };
+
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        let next = if i + 1 < len { bytes[i + 1] } else { 0 };
+        let next2 = if i + 2 < len { bytes[i + 2] } else { 0 };
+        match b {
+            b't' if next == b'c' && next2 == b'h' => {
+                emit(b'X');
+                i += 3;
+            }
+            b's' if next == b'h' => {
+                emit(b'X');
+                i += 2;
+            }
+            b'c' if next == b'h' => {
+                emit(b'X');
+                i += 2;
+            }
+            b'p' if next == b'h' => {
+                emit(b'f');
+                i += 2;
+            }
+            b'w' if next == b'h' => {
+                emit(b'v');
+                i += 2;
+            }
+            b'w' if next == b'r' => {
+                emit(b'r');
+                i += 2;
+            }
+            b'w' => {
+                emit(b'v');
+                i += 1;
+            }
+            b'k' if next == b'n' => {
+                emit(b'n');
+                i += 2;
+            }
+            b'g' if next == b'n' => {
+                emit(b'n');
+                i += 2;
+            }
+            b'g' if next == b'h' => {
+                i += 2;
+            }
+            b'c' if next == b'k' => {
+                emit(b'k');
+                i += 2;
+            }
+            b'q' if next == b'u' => {
+                emit(b'k');
+                i += 2;
+            }
+            b'q' => {
+                emit(b'k');
+                i += 1;
+            }
+            b'd' if next == b'g' && next2 != b'h' => {
+                emit(b'g');
+                i += 2;
+            }
+            b'x' => {
+                emit(b'k');
+                emit(b's');
+                i += 1;
+            }
+            b'c' if matches!(next, b'e' | b'i' | b'y') => {
+                emit(b's');
+                i += 1;
+            }
+            b'c' => {
+                emit(b'k');
+                i += 1;
+            }
+            b'j' => {
+                emit(b'g');
+                i += 1;
+            }
+            b'z' => {
+                emit(b's');
+                i += 1;
+            }
+            b'y' => {
+                emit(b'i');
+                i += 1;
+            }
+            other => {
+                emit(other);
+                i += 1;
+            }
+        }
+    }
+    // SAFETY: all emitted bytes are ASCII.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..out_len]) })
+}
+
+/// Stack-buffered voiced-class key collapse (`d->t`, `b->p`, `g->k`, `v->f`).
+#[inline]
+fn voiced_class_key_buf<'a>(phon: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let bytes = phon.as_bytes();
+    if bytes.len() > buf.len() || !phon.is_ascii() {
+        return None;
+    }
+    let mut out_len = 0usize;
+    let mut prev: u8 = 0;
+    for &b in bytes {
+        let mapped = match b {
+            b'd' => b't',
+            b'b' => b'p',
+            b'g' => b'k',
+            b'v' => b'f',
+            other => other,
+        };
+        if out_len == 0 || prev != mapped {
+            buf[out_len] = mapped;
+            out_len += 1;
+            prev = mapped;
+        }
+    }
+    // SAFETY: ASCII bytes.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..out_len]) })
+}
+
+/// Single-pass zero-intermediate-allocation phonetic transducer from an already-normalized
+/// lowercase ASCII alphanumeric string. Produces identical skeletons to the multi-replace
+/// English digraph rules while eliminating 22 intermediate heap allocations per token.
+fn phonetic_key_from_norm(lower: &str) -> String {
+    let bytes = lower.as_bytes();
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut emitted_any = false;
+    let mut prev: u8 = 0;
+
+    let mut emit = |b: u8| {
+        let is_vowel = matches!(b, b'a' | b'e' | b'i' | b'o' | b'u');
+        if !emitted_any {
+            emitted_any = true;
+            out.push(b as char);
+            prev = b;
+            return;
+        }
+        if is_vowel || b == b'h' {
+            return;
+        }
+        if prev != b {
+            out.push(b as char);
+            prev = b;
+        }
+    };
+
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        let next = if i + 1 < len { bytes[i + 1] } else { 0 };
+        let next2 = if i + 2 < len { bytes[i + 2] } else { 0 };
+        match b {
+            b't' if next == b'c' && next2 == b'h' => {
+                emit(b'X');
+                i += 3;
+            }
+            b's' if next == b'h' => {
+                emit(b'X');
+                i += 2;
+            }
+            b'c' if next == b'h' => {
+                emit(b'X');
+                i += 2;
+            }
+            b'p' if next == b'h' => {
+                emit(b'f');
+                i += 2;
+            }
+            b'w' if next == b'h' => {
+                emit(b'v');
+                i += 2;
+            }
+            b'w' if next == b'r' => {
+                emit(b'r');
+                i += 2;
+            }
+            b'w' => {
+                emit(b'v');
+                i += 1;
+            }
+            b'k' if next == b'n' => {
+                emit(b'n');
+                i += 2;
+            }
+            b'g' if next == b'n' => {
+                emit(b'n');
+                i += 2;
+            }
+            b'g' if next == b'h' => {
+                // Silent "gh" dropped cleanly before position-0 vowel retention.
+                i += 2;
+            }
+            b'c' if next == b'k' => {
+                emit(b'k');
+                i += 2;
+            }
+            b'q' if next == b'u' => {
+                emit(b'k');
+                i += 2;
+            }
+            b'q' => {
+                emit(b'k');
+                i += 1;
+            }
+            b'd' if next == b'g' && next2 != b'h' => {
+                emit(b'g');
+                i += 2;
+            }
+            b'x' => {
+                emit(b'k');
+                emit(b's');
+                i += 1;
+            }
+            b'c' if matches!(next, b'e' | b'i' | b'y') => {
+                emit(b's');
+                i += 1;
+            }
+            b'c' => {
+                emit(b'k');
+                i += 1;
+            }
+            b'j' => {
+                emit(b'g');
+                i += 1;
+            }
+            b'z' => {
+                emit(b's');
+                i += 1;
+            }
+            b'y' => {
+                emit(b'i');
+                i += 1;
+            }
+            other => {
+                emit(other);
+                i += 1;
             }
         }
     }
@@ -2520,52 +3108,134 @@ fn normalize_for_matching(input: &str) -> String {
 /// `"cube ctl"` <-> `"kubectl"`, `"roku"` <-> `"ryoku"`) match reliably.
 pub fn phonetic_key(input: &str) -> String {
     let lower = normalize_for_matching(input);
-    if lower.is_empty() {
-        return String::new();
+    phonetic_key_from_norm(&lower)
+}
+
+/// 32-bit presence bitmask over ASCII letters (`a..=z` -> bits 0..25) and digits (`0..=9` -> bits 26..31).
+#[inline]
+fn ascii_char_mask(norm: &str) -> u32 {
+    let mut mask = 0u32;
+    for &b in norm.as_bytes() {
+        if b.is_ascii_lowercase() {
+            mask |= 1u32 << (b - b'a');
+        } else if b.is_ascii_digit() {
+            mask |= 1u32 << (26 + ((b - b'0') % 6));
+        }
+    }
+    mask
+}
+
+/// Zero-allocation stack-buffered normalized Levenshtein similarity for short ASCII strings.
+#[inline]
+fn fast_normalized_levenshtein(a: &str, b: &str) -> f64 {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let m = ab.len();
+    let n = bb.len();
+    if m == 0 && n == 0 {
+        return 1.0;
+    }
+    if m == 0 || n == 0 {
+        return 0.0;
+    }
+    if ab == bb {
+        return 1.0;
+    }
+    if m > 63 || n > 63 || !a.is_ascii() || !b.is_ascii() {
+        return strsim::normalized_levenshtein(a, b);
     }
 
-    // Map English sound-alike digraphs BEFORE single-letter collapses so "ch"/"sh"/"tch"
-    // share the same sibilant/affricate marker ('X') rather than collapsing "cachy" to "k".
-    let replaced = lower
-        .replace("tch", "X")
-        .replace("sh", "X")
-        .replace("ch", "X")
-        .replace("ph", "f")
-        .replace("wh", "v")
-        .replace("kn", "n")
-        .replace("wr", "r")
-        .replace("gn", "n")
-        .replace("gh", "")
-        .replace("ck", "k")
-        .replace("qu", "k")
-        .replace("dg", "g")
-        .replace("x", "ks")
-        .replace("ce", "se")
-        .replace("ci", "si")
-        .replace("cy", "si")
-        .replace('c', "k")
-        .replace('q', "k")
-        .replace('j', "g")
-        .replace('z', "s")
-        .replace('w', "v")
-        .replace('y', "i");
-
-    let mut out = String::with_capacity(replaced.len());
-    let mut prev: Option<char> = None;
-    for (idx, ch) in replaced.chars().enumerate() {
-        let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u');
-        // Keep the very first character (even if a vowel) and all consonants/digits/'X';
-        // drop interior vowels and silent 'h'.
-        if idx > 0 && (is_vowel || ch == 'h') {
-            continue;
-        }
-        if prev == Some(ch) {
-            continue;
-        }
-        out.push(ch);
-        prev = Some(ch);
+    let mut prev = [0usize; 64];
+    let mut curr = [0usize; 64];
+    for j in 0..=n {
+        prev[j] = j;
     }
-    out
+    for i in 1..=m {
+        curr[0] = i;
+        let ai = ab[i - 1];
+        for j in 1..=n {
+            let cost = usize::from(ai != bb[j - 1]);
+            let del = prev[j] + 1;
+            let ins = curr[j - 1] + 1;
+            let sub = prev[j - 1] + cost;
+            curr[j] = del.min(ins).min(sub);
+        }
+        prev[..=n].copy_from_slice(&curr[..=n]);
+    }
+    1.0 - (prev[n] as f64 / m.max(n) as f64)
+}
+
+/// Zero-allocation stack-buffered Jaro-Winkler similarity matching `strsim::jaro_winkler`
+/// for short ASCII strings (`<= 64` bytes).
+#[inline]
+fn fast_jaro_winkler(a: &str, b: &str) -> f64 {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let m = ab.len();
+    let n = bb.len();
+    if m == 0 && n == 0 {
+        return 1.0;
+    }
+    if m == 0 || n == 0 {
+        return 0.0;
+    }
+    if ab == bb {
+        return 1.0;
+    }
+    if m > 64 || n > 64 || !a.is_ascii() || !b.is_ascii() {
+        return strsim::jaro_winkler(a, b);
+    }
+
+    let search_range = (m.max(n) / 2).saturating_sub(1);
+    let mut a_matched = [false; 64];
+    let mut b_matched = [false; 64];
+    let mut matches = 0usize;
+
+    for i in 0..m {
+        let start = i.saturating_sub(search_range);
+        let end = (i + search_range + 1).min(n);
+        let ai = ab[i];
+        for j in start..end {
+            if !b_matched[j] && ai == bb[j] {
+                a_matched[i] = true;
+                b_matched[j] = true;
+                matches += 1;
+                break;
+            }
+        }
+    }
+
+    if matches == 0 {
+        return 0.0;
+    }
+
+    let mut half_transpositions = 0usize;
+    let mut k = 0usize;
+    for i in 0..m {
+        if a_matched[i] {
+            while !b_matched[k] {
+                k += 1;
+            }
+            if ab[i] != bb[k] {
+                half_transpositions += 1;
+            }
+            k += 1;
+        }
+    }
+
+    let mf = matches as f64;
+    let jaro =
+        (mf / m as f64 + mf / n as f64 + (mf - (half_transpositions as f64 / 2.0)) / mf) / 3.0;
+    if jaro > 0.7 {
+        let max_prefix = m.min(n).min(4);
+        let mut prefix = 0usize;
+        while prefix < max_prefix && ab[prefix] == bb[prefix] {
+            prefix += 1;
+        }
+        (jaro + 0.1 * prefix as f64 * (1.0 - jaro)).min(1.0)
+    } else {
+        jaro
+    }
 }
 
 /// Collapse voiced/unvoiced English consonant twins (`d->t`, `b->p`, `g->k`, `v->f`)
@@ -2640,68 +3310,77 @@ fn pronunciation_starts_compatible(a_pron: &str, b_pron: &str) -> bool {
 }
 
 /// Weighted phonetic edit similarity in `[0.0, 1.0]` over short [`pronunciation_key`]
-/// skeletons. Penalizes common English ASR confusions (`ch`/`k`, `ch`/`s`, `m`/`n`,
-/// `f`/`p`, `l`/`r`, leading `h`/vowel drops, trailing stop/sibilant drops) softly while
-/// keeping unrelated consonants at full edit cost `1.0`.
+/// skeletons. Zero-allocation stack-buffered DP over ASCII bytes.
 fn weighted_phonetic_similarity(a: &str, b: &str) -> f64 {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let m = ab.len().min(63);
+    let n = bb.len().min(63);
     if m == 0 || n == 0 {
         return 0.0;
     }
-    if a == b {
+    if ab[..m] == bb[..n] {
         return 1.0;
     }
+    let ab = &ab[..m];
+    let bb = &bb[..n];
 
-    let sub_cost = |ca: char, cb: char| -> f64 {
+    #[inline]
+    fn sub_cost(ca: u8, cb: u8) -> f64 {
         if ca == cb {
             return 0.0;
         }
         match (ca, cb) {
-            ('V', 'h') | ('h', 'V') => 0.25,
-            ('X', 'k') | ('k', 'X') | ('X', 's') | ('s', 'X') | ('m', 'n') | ('n', 'm') => 0.35,
-            ('f', 'p') | ('p', 'f') | ('l', 'r') | ('r', 'l') => 0.45,
+            (b'V', b'h') | (b'h', b'V') => 0.25,
+            (b'X', b'k')
+            | (b'k', b'X')
+            | (b'X', b's')
+            | (b's', b'X')
+            | (b'm', b'n')
+            | (b'n', b'm') => 0.35,
+            (b'f', b'p') | (b'p', b'f') | (b'l', b'r') | (b'r', b'l') => 0.45,
             _ => 1.0,
         }
-    };
+    }
 
-    let del_cost = |chars: &[char], idx: usize| -> f64 {
+    #[inline]
+    fn del_cost(chars: &[u8], idx: usize) -> f64 {
         let ch = chars[idx];
-        if idx == 0 && matches!(ch, 'V' | 'h') {
+        if idx == 0 && matches!(ch, b'V' | b'h') {
             return 0.35;
         }
-        if ch == 'X' {
-            let prev_ks = idx > 0 && matches!(chars[idx - 1], 'k' | 's');
-            let next_ks = idx + 1 < chars.len() && matches!(chars[idx + 1], 'k' | 's');
+        if ch == b'X' {
+            let prev_ks = idx > 0 && matches!(chars[idx - 1], b'k' | b's');
+            let next_ks = idx + 1 < chars.len() && matches!(chars[idx + 1], b'k' | b's');
             if prev_ks || next_ks {
                 return 0.40;
             }
         }
-        if idx + 1 == chars.len() && chars.len() >= 3 && matches!(ch, 's' | 't' | 'n') {
+        if idx + 1 == chars.len() && chars.len() >= 3 && matches!(ch, b's' | b't' | b'n') {
             return 0.55;
         }
         1.0
-    };
-
-    let mut dp = vec![vec![0.0_f64; n + 1]; m + 1];
-    for i in 1..=m {
-        dp[i][0] = dp[i - 1][0] + del_cost(&a_chars, i - 1);
     }
+
+    let mut prev = [0.0_f64; 64];
+    let mut curr = [0.0_f64; 64];
     for j in 1..=n {
-        dp[0][j] = dp[0][j - 1] + del_cost(&b_chars, j - 1);
+        prev[j] = prev[j - 1] + del_cost(bb, j - 1);
     }
     for i in 1..=m {
+        let dc_a = del_cost(ab, i - 1);
+        curr[0] = prev[0] + dc_a;
+        let ai = ab[i - 1];
         for j in 1..=n {
-            let cost_sub = dp[i - 1][j - 1] + sub_cost(a_chars[i - 1], b_chars[j - 1]);
-            let cost_del = dp[i - 1][j] + del_cost(&a_chars, i - 1);
-            let cost_ins = dp[i][j - 1] + del_cost(&b_chars, j - 1);
-            dp[i][j] = cost_sub.min(cost_del).min(cost_ins);
+            let cost_sub = prev[j - 1] + sub_cost(ai, bb[j - 1]);
+            let cost_del = prev[j] + dc_a;
+            let cost_ins = curr[j - 1] + del_cost(bb, j - 1);
+            curr[j] = cost_sub.min(cost_del).min(cost_ins);
         }
+        prev[..=n].copy_from_slice(&curr[..=n]);
     }
 
-    (1.0 - dp[m][n] / (m.max(n) as f64)).clamp(0.0, 1.0)
+    (1.0 - prev[n] / (m.max(n) as f64)).clamp(0.0, 1.0)
 }
 
 /// Short OCR/UI boilerplate tokens that should never be promoted into the LLM's
@@ -2775,9 +3454,16 @@ pub fn extract_repeated_active_screen_terms(
                 if !(3..=32).contains(&char_len) || !w.chars().any(char::is_alphabetic) {
                     continue;
                 }
-                let lower = w.to_ascii_lowercase();
-                if is_common_english_word(&lower) || REPEATED_SCREEN_NOISE.contains(&lower.as_str())
-                {
+                let mut lower_buf = [0u8; 64];
+                let lower_owned;
+                let lower = match to_ascii_lower_stack(w, &mut lower_buf) {
+                    Some(s) => s,
+                    None => {
+                        lower_owned = w.to_ascii_lowercase();
+                        lower_owned.as_str()
+                    }
+                };
+                if is_common_english_word(lower) || REPEATED_SCREEN_NOISE_SET.contains(lower) {
                     continue;
                 }
                 // Skip raw URLs/file paths with slashes (sub-tokens are handled separately if needed,
@@ -2821,15 +3507,31 @@ pub fn extract_repeated_active_screen_terms(
             for pair in words.windows(2) {
                 let p0 = pair[0];
                 let p1 = pair[1];
-                let l0 = p0.to_ascii_lowercase();
-                let l1 = p1.to_ascii_lowercase();
+                let mut l0_buf = [0u8; 64];
+                let mut l1_buf = [0u8; 64];
+                let l0_owned;
+                let l1_owned;
+                let l0 = match to_ascii_lower_stack(p0, &mut l0_buf) {
+                    Some(s) => s,
+                    None => {
+                        l0_owned = p0.to_ascii_lowercase();
+                        l0_owned.as_str()
+                    }
+                };
+                let l1 = match to_ascii_lower_stack(p1, &mut l1_buf) {
+                    Some(s) => s,
+                    None => {
+                        l1_owned = p1.to_ascii_lowercase();
+                        l1_owned.as_str()
+                    }
+                };
                 if p0.len() < 2
                     || (p1.len() < 2 && !p1.chars().all(|c| c.is_ascii_digit()))
                     || p0.len() + p1.len() > 28
-                    || is_function_stopword(&l0)
-                    || is_function_stopword(&l1)
-                    || REPEATED_SCREEN_NOISE.contains(&l0.as_str())
-                    || REPEATED_SCREEN_NOISE.contains(&l1.as_str())
+                    || is_function_stopword(l0)
+                    || is_function_stopword(l1)
+                    || REPEATED_SCREEN_NOISE_SET.contains(l0)
+                    || REPEATED_SCREEN_NOISE_SET.contains(l1)
                     || p0.contains('/')
                     || p1.contains('/')
                 {
@@ -2837,7 +3539,7 @@ pub fn extract_repeated_active_screen_terms(
                 }
                 // Only count phrases where the first word is non-common (e.g. "cachy os",
                 // "Gemma 3") so common pairs never pollute the repeated-terms list.
-                if is_common_english_word(&l0) {
+                if is_common_english_word(l0) {
                     continue;
                 }
                 let phrase = format!("{p0} {p1}");
@@ -2962,6 +3664,23 @@ pub fn match_screen_terms_detailed(
     active_corpus: &str,
     full_corpus: &str,
 ) -> Vec<ScreenTermMatch> {
+    match_screen_terms_core(raw_transcript, active_corpus, full_corpus, false).matches
+}
+
+fn match_screen_terms_and_repeated(
+    raw_transcript: &str,
+    active_corpus: &str,
+    full_corpus: &str,
+) -> ScreenContextAnalysis {
+    match_screen_terms_core(raw_transcript, active_corpus, full_corpus, true)
+}
+
+fn match_screen_terms_core(
+    raw_transcript: &str,
+    active_corpus: &str,
+    full_corpus: &str,
+    compute_repeated: bool,
+) -> ScreenContextAnalysis {
     use std::collections::HashSet;
 
     // 1. Collect spoken unigrams, bigrams, and trigrams with original surface text.
@@ -2992,15 +3711,18 @@ pub fn match_screen_terms_detailed(
         .collect();
 
     if spoken_tokens.is_empty() {
-        return Vec::new();
+        return ScreenContextAnalysis::default();
     }
 
     struct SpokenProbe {
         spoken_orig: String,
         norm: String,
+        alpha: String,
         phon: String,
         voiced: String,
         pron: String,
+        mask: u32,
+        first_voiced: u8,
         word_start: usize,
         word_count: usize,
         is_common: bool,
@@ -3022,16 +3744,22 @@ pub fn match_screen_terms_detailed(
             continue;
         }
         if seen_probes.insert((norm.clone(), 1)) {
-            let phon = phonetic_key(w);
+            let phon = phonetic_key_from_norm(&norm);
             let voiced = voiced_class_key(&phon);
             let pron = pronunciation_key(&voiced);
+            let first_voiced = voiced.as_bytes().first().copied().unwrap_or(0);
+            let mask = ascii_char_mask(&norm);
+            let alpha: String = norm.chars().filter(|c| c.is_ascii_alphabetic()).collect();
             let is_common = is_common_english_word(&lower) || is_common_english_word(&norm);
             probes.push(SpokenProbe {
                 spoken_orig: w.clone(),
-                norm: norm.clone(),
+                norm,
+                alpha,
                 phon,
                 voiced,
                 pron,
+                mask,
+                first_voiced,
                 word_start: idx,
                 word_count: 1,
                 is_common,
@@ -3058,17 +3786,23 @@ pub fn match_screen_terms_detailed(
         let orig = format!("{} {}", pair[0].clean, pair[1].clean);
         let norm = normalize_for_matching(&orig);
         if norm.len() >= 4 && seen_probes.insert((norm.clone(), 2)) {
-            let phon = phonetic_key(&orig);
+            let phon = phonetic_key_from_norm(&norm);
             let voiced = voiced_class_key(&phon);
             let pron = pronunciation_key(&voiced);
+            let first_voiced = voiced.as_bytes().first().copied().unwrap_or(0);
+            let mask = ascii_char_mask(&norm);
+            let alpha: String = norm.chars().filter(|c| c.is_ascii_alphabetic()).collect();
             let c0 = is_common_english_word(&l0) || is_common_english_word(&n0);
             let c1 = is_common_english_word(&l1) || is_common_english_word(&n1);
             probes.push(SpokenProbe {
                 spoken_orig: orig,
                 norm,
+                alpha,
                 phon,
                 voiced,
                 pron,
+                mask,
+                first_voiced,
                 word_start: idx,
                 word_count: 2,
                 is_common: c0 && c1,
@@ -3100,9 +3834,12 @@ pub fn match_screen_terms_detailed(
         }
         let norm = normalize_for_matching(&orig);
         if norm.len() >= 5 && seen_probes.insert((norm.clone(), 3)) {
-            let phon = phonetic_key(&orig);
+            let phon = phonetic_key_from_norm(&norm);
             let voiced = voiced_class_key(&phon);
             let pron = pronunciation_key(&voiced);
+            let first_voiced = voiced.as_bytes().first().copied().unwrap_or(0);
+            let mask = ascii_char_mask(&norm);
+            let alpha: String = norm.chars().filter(|c| c.is_ascii_alphabetic()).collect();
             let l1 = tri[1].clean.to_ascii_lowercase();
             let n1 = normalize_for_matching(&tri[1].clean);
             let c0 = is_common_english_word(&l0) || is_common_english_word(&n0);
@@ -3111,9 +3848,12 @@ pub fn match_screen_terms_detailed(
             probes.push(SpokenProbe {
                 spoken_orig: orig,
                 norm,
+                alpha,
                 phon,
                 voiced,
                 pron,
+                mask,
+                first_voiced,
                 word_start: idx,
                 word_count: 3,
                 is_common: c0 && c1 && c2,
@@ -3123,62 +3863,91 @@ pub fn match_screen_terms_detailed(
     }
 
     if probes.is_empty() {
-        return Vec::new();
+        return ScreenContextAnalysis::default();
+    }
+
+    // Pre-bucket probes by their first voiced ASCII byte so candidate scoring visits only
+    // ~1/20th of probes instead of an O(|candidates| * |probes|) Cartesian scan.
+    let mut probes_by_first_voiced: [Vec<usize>; 128] = std::array::from_fn(|_| Vec::new());
+    for (idx, p) in probes.iter().enumerate() {
+        let b = p.first_voiced as usize;
+        if b < 128 {
+            probes_by_first_voiced[b].push(idx);
+        }
     }
 
     // 2. Collect ALL candidate terms (unigrams, URL/path sub-tokens, and 2-word phrases)
     // across active window first, then full monitor, tracking frequency + active-window origin.
     struct CandidateInfo {
         surface: String,
+        norm: String,
         count: u32,
         active_count: u32,
         in_active: bool,
         is_phrase: bool,
+        distinctive: bool,
+        is_common: bool,
     }
 
-    let mut cand_map: HashMap<String, CandidateInfo> = HashMap::new();
+    let mut cand_map: HashMap<String, CandidateInfo> = HashMap::with_capacity(2048);
 
     let mut register_candidate = |raw_term: &str, in_active: bool, is_phrase: bool| {
-        if cand_map.len() >= MAX_SCREEN_CANDIDATES {
-            let key = raw_term.to_ascii_lowercase();
-            if let Some(existing) = cand_map.get_mut(&key) {
-                existing.count = existing.count.saturating_add(1);
-                if in_active {
-                    existing.active_count = existing.active_count.saturating_add(1);
-                }
-                existing.in_active |= in_active;
+        let mut key_buf = [0u8; 64];
+        let key_owned;
+        let key_str = match to_ascii_lower_stack(raw_term, &mut key_buf) {
+            Some(s) => s,
+            None => {
+                key_owned = raw_term.to_ascii_lowercase();
+                key_owned.as_str()
+            }
+        };
+
+        if let Some(existing) = cand_map.get_mut(key_str) {
+            existing.count = existing.count.saturating_add(1);
+            if in_active {
+                existing.active_count = existing.active_count.saturating_add(1);
+            }
+            existing.in_active |= in_active;
+            if !existing.distinctive && is_distinctive_term(raw_term) {
+                existing.surface = raw_term.to_string();
+                existing.distinctive = true;
             }
             return;
         }
-        let key = raw_term.to_ascii_lowercase();
-        match cand_map.get_mut(&key) {
-            Some(existing) => {
-                existing.count = existing.count.saturating_add(1);
-                if in_active {
-                    existing.active_count = existing.active_count.saturating_add(1);
-                }
-                existing.in_active |= in_active;
-                // Prefer distinctive casing (e.g. "CachyOS" over "cachyos") when both appear.
-                if is_distinctive_term(raw_term) && !is_distinctive_term(&existing.surface) {
-                    existing.surface = raw_term.to_string();
-                }
-            }
-            None => {
-                cand_map.insert(
-                    key,
-                    CandidateInfo {
-                        surface: raw_term.to_string(),
-                        count: 1,
-                        active_count: u32::from(in_active),
-                        in_active,
-                        is_phrase,
-                    },
-                );
-            }
+
+        if cand_map.len() >= MAX_SCREEN_CANDIDATES {
+            return;
         }
+
+        let norm = normalize_for_matching(raw_term);
+        if norm.len() < 3 {
+            return;
+        }
+        let distinctive = is_distinctive_term(raw_term);
+        let is_common = !is_phrase && is_common_english_word(key_str);
+        cand_map.insert(
+            key_str.to_string(),
+            CandidateInfo {
+                surface: raw_term.to_string(),
+                norm,
+                count: 1,
+                active_count: u32::from(in_active),
+                in_active,
+                is_phrase,
+                distinctive,
+                is_common,
+            },
+        );
     };
 
     let mut index_corpus = |corpus: &str, in_active: bool| {
+        let mut lower_buf = [0u8; 64];
+        let mut l0_buf = [0u8; 64];
+        let mut l1_buf = [0u8; 64];
+        let mut seg_buf = [0u8; 64];
+        let mut phrase_buf = String::with_capacity(48);
+        let mut words: Vec<&str> = Vec::with_capacity(32);
+
         for line in corpus.lines() {
             // Split each line on clause/list separators first so 2-word phrases never glue
             // unrelated comma-separated tokens (e.g. "wireguard, zustand") together.
@@ -3188,22 +3957,36 @@ pub fn match_screen_terms_detailed(
                     '|' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '<' | '>'
                 )
             }) {
-                let words: Vec<&str> = clause
-                    .split_whitespace()
-                    .map(clean_token_edges)
-                    .filter(|w| !w.is_empty() && w.chars().any(char::is_alphanumeric))
-                    .collect();
+                words.clear();
+                for raw in clause.split_whitespace() {
+                    let w = clean_token_edges(raw);
+                    if !w.is_empty() && w.chars().any(char::is_alphanumeric) {
+                        words.push(w);
+                    }
+                }
 
                 for &w in &words {
-                    let char_len = w.chars().count();
-                    let lower = w.to_ascii_lowercase();
-
+                    let char_len = if w.is_ascii() {
+                        w.len()
+                    } else {
+                        w.chars().count()
+                    };
                     if (3..=36).contains(&char_len) && w.chars().any(char::is_alphabetic) {
                         let distinctive = is_distinctive_term(w);
-                        // Skip plain common everyday English words ("break", "updates", "system")
-                        // as standalone rescue targets so they never hijack normal speech.
-                        if distinctive || !is_common_english_word(&lower) {
+                        if distinctive {
                             register_candidate(w, in_active, false);
+                        } else {
+                            let owned;
+                            let lower = match to_ascii_lower_stack(w, &mut lower_buf) {
+                                Some(s) => s,
+                                None => {
+                                    owned = w.to_ascii_lowercase();
+                                    owned.as_str()
+                                }
+                            };
+                            if !is_common_english_word(lower) {
+                                register_candidate(w, in_active, false);
+                            }
                         }
                     }
 
@@ -3212,11 +3995,23 @@ pub fn match_screen_terms_detailed(
                     if w.contains(['/', ':', '=', '?', '&', '-', '_', '.']) {
                         for seg in w.split(['/', ':', '=', '?', '&', '-', '_', '.']) {
                             let clean_seg = clean_token_edges(seg);
-                            let seg_len = clean_seg.chars().count();
+                            let seg_len = if clean_seg.is_ascii() {
+                                clean_seg.len()
+                            } else {
+                                clean_seg.chars().count()
+                            };
                             if (3..=32).contains(&seg_len)
                                 && clean_seg.chars().any(char::is_alphabetic)
                             {
-                                let seg_lower = clean_seg.to_ascii_lowercase();
+                                let owned;
+                                let seg_lower = match to_ascii_lower_stack(clean_seg, &mut seg_buf)
+                                {
+                                    Some(s) => s,
+                                    None => {
+                                        owned = clean_seg.to_ascii_lowercase();
+                                        owned.as_str()
+                                    }
+                                };
                                 if seg_lower != "http"
                                     && seg_lower != "https"
                                     && seg_lower != "www"
@@ -3224,7 +4019,7 @@ pub fn match_screen_terms_detailed(
                                     && seg_lower != "org"
                                     && seg_lower != "net"
                                     && (is_distinctive_term(clean_seg)
-                                        || !is_common_english_word(&seg_lower))
+                                        || !is_common_english_word(seg_lower))
                                 {
                                     register_candidate(clean_seg, in_active, false);
                                 }
@@ -3239,9 +4034,17 @@ pub fn match_screen_terms_detailed(
                 for pair in words.windows(2) {
                     let p0 = pair[0];
                     let p1 = pair[1];
-                    let len0 = p0.chars().count();
-                    let len1 = p1.chars().count();
-                    let p1_is_digit = p1.chars().all(|c| c.is_ascii_digit());
+                    let len0 = if p0.is_ascii() {
+                        p0.len()
+                    } else {
+                        p0.chars().count()
+                    };
+                    let len1 = if p1.is_ascii() {
+                        p1.len()
+                    } else {
+                        p1.chars().count()
+                    };
+                    let p1_is_digit = p1.bytes().all(|b| b.is_ascii_digit());
                     if len0 < 2 || (len1 < 2 && !p1_is_digit) || len0 + len1 > 36 {
                         continue;
                     }
@@ -3249,18 +4052,35 @@ pub fn match_screen_terms_detailed(
                     {
                         continue;
                     }
-                    let l0 = p0.to_ascii_lowercase();
-                    let l1 = p1.to_ascii_lowercase();
-                    if is_function_stopword(&l0) || is_function_stopword(&l1) {
+                    let l0_owned;
+                    let l1_owned;
+                    let l0 = match to_ascii_lower_stack(p0, &mut l0_buf) {
+                        Some(s) => s,
+                        None => {
+                            l0_owned = p0.to_ascii_lowercase();
+                            l0_owned.as_str()
+                        }
+                    };
+                    let l1 = match to_ascii_lower_stack(p1, &mut l1_buf) {
+                        Some(s) => s,
+                        None => {
+                            l1_owned = p1.to_ascii_lowercase();
+                            l1_owned.as_str()
+                        }
+                    };
+                    if is_function_stopword(l0) || is_function_stopword(l1) {
                         continue;
                     }
                     let interesting = is_distinctive_term(p0)
                         || is_distinctive_term(p1)
-                        || !is_common_english_word(&l0)
-                        || !is_common_english_word(&l1);
+                        || !is_common_english_word(l0)
+                        || !is_common_english_word(l1);
                     if interesting {
-                        let phrase = format!("{p0} {p1}");
-                        register_candidate(&phrase, in_active, true);
+                        phrase_buf.clear();
+                        phrase_buf.push_str(p0);
+                        phrase_buf.push(' ');
+                        phrase_buf.push_str(p1);
+                        register_candidate(&phrase_buf, in_active, true);
                     }
                 }
             }
@@ -3280,26 +4100,41 @@ pub fn match_screen_terms_detailed(
     }
 
     if cand_map.is_empty() {
-        return Vec::new();
+        return ScreenContextAnalysis::default();
     }
 
     // Aggregate active-window occurrence counts by normalized family (so e.g. "cachy os",
     // "cachyos", and "CachyOS" combine their repetition evidence cleanly) and collect exact
     // on-screen normalized words so real on-screen words are never treated as gibberish.
-    let mut active_family_counts: HashMap<String, u32> = HashMap::new();
-    let mut screen_exact_norms: HashSet<String> = HashSet::new();
+    let mut active_family_counts: HashMap<&str, u32> = HashMap::with_capacity(cand_map.len());
+    let mut screen_exact_norms: HashSet<&str> = HashSet::with_capacity(cand_map.len());
     for cand in cand_map.values() {
-        let norm = normalize_for_matching(&cand.surface);
-        if norm.len() >= 3 {
-            screen_exact_norms.insert(norm.clone());
-            if cand.active_count > 0 {
-                let entry = active_family_counts.entry(norm).or_insert(0);
-                *entry = entry.saturating_add(cand.active_count);
-            }
+        screen_exact_norms.insert(cand.norm.as_str());
+        if cand.active_count > 0 {
+            let entry = active_family_counts.entry(cand.norm.as_str()).or_insert(0);
+            *entry = entry.saturating_add(cand.active_count);
         }
     }
 
-    // 3. Score each candidate against every spoken probe.
+    // Pre-filter the tiny subset of probes eligible for the relaxed repeated-screen-term
+    // OOV/gibberish rescue tier (typically 0-15 probes instead of 200+).
+    let gibberish_probes: Vec<usize> = probes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            if !p.is_common
+                && p.norm.len() >= 4
+                && !screen_exact_norms.contains(p.norm.as_str())
+                && !(p.word_count >= 2 && p.edges_common)
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // 3. Score each candidate against ONLY compatible bucketed probes.
     struct RawMatch {
         spoken: String,
         screen_term: String,
@@ -3311,299 +4146,61 @@ pub fn match_screen_terms_detailed(
     }
 
     let mut raw_matches: Vec<RawMatch> = Vec::new();
+    let mut phon_buf = [0u8; 64];
+    let mut voiced_buf = [0u8; 64];
 
     for cand in cand_map.values() {
-        let cand_norm = normalize_for_matching(&cand.surface);
-        if cand_norm.len() < 3 {
+        let cand_norm = cand.norm.as_str();
+        let cand_phon_owned;
+        let cand_phon: &str = match phonetic_key_from_norm_buf(cand_norm, &mut phon_buf) {
+            Some(s) => s,
+            None => {
+                cand_phon_owned = phonetic_key_from_norm(cand_norm);
+                cand_phon_owned.as_str()
+            }
+        };
+        let cand_voiced_owned;
+        let cand_voiced: &str = match voiced_class_key_buf(cand_phon, &mut voiced_buf) {
+            Some(s) => s,
+            None => {
+                cand_voiced_owned = voiced_class_key(cand_phon);
+                cand_voiced_owned.as_str()
+            }
+        };
+        let cand_first_voiced = cand_voiced.as_bytes().first().copied().unwrap_or(0);
+        let cand_active_family_count = active_family_counts.get(cand_norm).copied().unwrap_or(0);
+        let cand_is_common = cand.is_common;
+        let cand_repeated_eligible =
+            cand.in_active && cand_active_family_count >= 2 && !cand_is_common;
+
+        let normal_bucket: &[usize] = if (cand_first_voiced as usize) < 128 {
+            &probes_by_first_voiced[cand_first_voiced as usize]
+        } else {
+            &[]
+        };
+        if normal_bucket.is_empty() && (!cand_repeated_eligible || gibberish_probes.is_empty()) {
             continue;
         }
-        let cand_alpha: String = cand_norm
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .collect();
-        let cand_phon = phonetic_key(&cand.surface);
-        let cand_voiced = voiced_class_key(&cand_phon);
-        let cand_pron = pronunciation_key(&cand_voiced);
-        let distinctive = is_distinctive_term(&cand.surface);
+
+        let cand_pron = if cand_repeated_eligible {
+            pronunciation_key(cand_voiced)
+        } else {
+            String::new()
+        };
+        let mut cand_alpha_cache: Option<String> = None;
+        let cand_mask = ascii_char_mask(cand_norm);
+        let distinctive = cand.distinctive;
         let strongly_branded = is_strongly_branded(&cand.surface);
-        let cand_lower = cand.surface.to_ascii_lowercase();
-        let cand_is_common = !cand.is_phrase && is_common_english_word(&cand_lower);
-        let cand_first_voiced = cand_voiced.chars().next();
-        let cand_active_family_count = active_family_counts.get(&cand_norm).copied().unwrap_or(0);
         let effective_count = cand.count.max(cand_active_family_count);
+        let cand_words = cand.surface.split_whitespace().count();
 
-        let mut best: Option<(f64, &SpokenProbe, bool)> = None;
+        let mut best: Option<(f64, usize, bool)> = None;
 
-        for probe in &probes {
-            // 1. Never expand a single spoken word into a 2-word screen phrase unless the
-            // normalized letters are literally identical (prevents "work" -> "QA Work" and
-            // "replaced" -> "release ID").
-            if probe.word_count == 1 && cand.is_phrase && probe.norm != cand_norm {
-                continue;
-            }
-
-            // Eligibility for the repeated-screen-term OOV/gibberish phonetic rescue tier:
-            // ONLY activates when the spoken word/phrase is NOT an everyday English word and
-            // does NOT already appear verbatim on screen, AND the candidate appears multiple
-            // times (>= 2) in the active window.
-            let repeated_gibberish_eligible = cand.in_active
-                && cand_active_family_count >= 2
-                && !cand_is_common
-                && !probe.is_common
-                && probe.norm.len() >= 4
-                && probe.norm != cand_norm
-                && !screen_exact_norms.contains(&probe.norm)
-                && !(probe.word_count >= 2 && probe.edges_common);
-
-            // 2. Strict starting-sound agreement for normal candidates; only relaxed when
-            // `repeated_gibberish_eligible` is true (e.g., "iperland" -> "hyprland",
-            // "amarchy" -> "omarchy", "lacrity" -> "alacritty", "yoku" -> "ryoku").
-            let same_first_voiced = probe.voiced.chars().next() == cand_first_voiced;
-            if !same_first_voiced && !repeated_gibberish_eligible {
-                continue;
-            }
-
-            let max_len = probe.norm.len().max(cand_norm.len()) as f64;
-            let min_len = probe.norm.len().min(cand_norm.len()) as f64;
-
-            let repeated_gibberish_score =
-                if repeated_gibberish_eligible && min_len / max_len >= 0.62 {
-                    let jw = strsim::jaro_winkler(&probe.norm, &cand_norm);
-                    let lev = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
-                    let phon_sim = weighted_phonetic_similarity(&probe.pron, &cand_pron);
-
-                    let p_min = probe.pron.len().min(cand_pron.len());
-                    let p_max = probe.pron.len().max(cand_pron.len());
-                    let path_a = pronunciation_starts_compatible(&probe.pron, &cand_pron)
-                        && ((p_min >= 3 && phon_sim >= 0.82 && jw >= 0.72 && lev >= 0.55)
-                            || (p_min == 2
-                                && p_max >= 3
-                                && phon_sim >= 0.82
-                                && jw >= 0.72
-                                && lev >= 0.65)
-                            || (p_min == 2
-                                && p_max == 2
-                                && phon_sim >= 0.99
-                                && jw >= 0.72
-                                && lev >= 0.58));
-
-                    let single_leading_drop = (cand_norm.len() == probe.norm.len() + 1
-                        && cand_norm.ends_with(&probe.norm))
-                        || (probe.norm.len() == cand_norm.len() + 1
-                            && probe.norm.ends_with(&cand_norm));
-                    let same_tail_pron = probe.pron.len() >= 3
-                        && cand_pron.len() >= 3
-                        && probe.pron.chars().skip(1).eq(cand_pron.chars().skip(1));
-                    let path_b = min_len >= 4.0
-                        && ((single_leading_drop && lev >= 0.74)
-                            || (same_tail_pron && lev >= 0.71 && jw >= 0.72));
-
-                    if path_a || path_b {
-                        let repeat_bonus = if cand_active_family_count >= 3 {
-                            0.02
-                        } else {
-                            0.0
-                        };
-                        0.88 + 0.04 * phon_sim + repeat_bonus
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-
-            let normal_base_score = if !same_first_voiced {
-                0.0
-            } else {
-                let exact_3phon = probe.phon == cand_phon && probe.phon.len() >= 3;
-                let min_ratio = if exact_3phon {
-                    0.55
-                } else if probe.word_count == 1 {
-                    0.70
-                } else {
-                    0.62
-                };
-                if min_len / max_len < min_ratio {
-                    0.0
-                } else if probe.word_count == 1 && probe.is_common {
-                    // 3. Protect common everyday spoken English words ("work", "around", "meant",
-                    // "take", "also", "reason", "build", "published", "workflow", "clearly", "replaced"):
-                    // NEVER match a common spoken unigram to a random screen word — ONLY allow an exact
-                    // normalized casing upgrade or a near-identical strongly branded identifier (e.g. "tripod" -> "Tripo3D").
-                    if probe.norm == cand_norm {
-                        if strongly_branded && probe.spoken_orig != cand.surface {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    } else if strongly_branded {
-                        let jw_guard = strsim::jaro_winkler(&probe.norm, &cand_norm);
-                        let lev_guard = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
-                        if jw_guard >= 0.90 && lev_guard >= 0.70 {
-                            let jw = jw_guard;
-                            let lev = lev_guard;
-                            let alpha_jw = if cand_alpha.len() >= 4 {
-                                let probe_alpha: String = probe
-                                    .norm
-                                    .chars()
-                                    .filter(|c| c.is_ascii_alphabetic())
-                                    .collect();
-                                if probe_alpha.len() >= 4 {
-                                    strsim::jaro_winkler(&probe_alpha, &cand_alpha)
-                                } else {
-                                    0.0
-                                }
-                            } else {
-                                0.0
-                            };
-                            let phon_score = if !probe.phon.is_empty()
-                                && probe.phon == cand_phon
-                                && ((probe.phon.len() >= 3 && (jw >= 0.62 || lev >= 0.45))
-                                    || (probe.phon.len() == 2 && jw >= 0.78 && lev >= 0.60))
-                            {
-                                0.90 + 0.08 * lev
-                            } else {
-                                0.0
-                            };
-                            let lexical = if jw >= 0.88 && lev >= 0.70 && !cand.is_phrase {
-                                jw * 0.6 + lev * 0.4
-                            } else if alpha_jw >= 0.90 && lev >= 0.65 {
-                                alpha_jw * 0.90
-                            } else {
-                                0.0
-                            };
-                            lexical.max(phon_score)
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else if probe.norm == cand_norm {
-                    if strongly_branded && probe.spoken_orig != cand.surface {
-                        1.0
-                    } else if distinctive
-                        && !cand_is_common
-                        && !probe.is_common
-                        && probe.spoken_orig != cand.surface
-                    {
-                        1.0
-                    } else if cand.is_phrase
-                        && !probe.spoken_orig.eq_ignore_ascii_case(&cand.surface)
-                    {
-                        0.98
-                    } else {
-                        0.0
-                    }
-                } else {
-                    let jw = strsim::jaro_winkler(&probe.norm, &cand_norm);
-                    let lev = strsim::normalized_levenshtein(&probe.norm, &cand_norm);
-
-                    let alpha_jw = if cand_alpha.len() >= 4 {
-                        let probe_alpha: String = probe
-                            .norm
-                            .chars()
-                            .filter(|c| c.is_ascii_alphabetic())
-                            .collect();
-                        if probe_alpha.len() >= 4 {
-                            strsim::jaro_winkler(&probe_alpha, &cand_alpha)
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    };
-
-                    // Exact phonetic consonant-skeleton match (handles "cash os" <-> "cachy os"/"cachyos",
-                    // "jama three" <-> "Gemma 3", "roku" <-> "ryoku", "nick sauce" <-> "nixos",
-                    // "kaylith" <-> "Kaelith", "cube ctl" <-> "kubectl", "zoo stand" <-> "zustand",
-                    // "Mindy" <-> "Mandy").
-                    let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
-                        let exact_phon_ok = if probe.phon == cand_phon {
-                            if probe.phon.len() >= 3 {
-                                jw >= 0.62 || lev >= 0.45
-                            } else if probe.phon.len() == 2 {
-                                jw >= 0.78 && lev >= 0.60
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if exact_phon_ok {
-                            // Scale slightly by Levenshtein similarity so a tighter span like
-                            // "Santoni 3js" (lev=0.91) beats a looser span like "says Santoni 3js" (lev=0.67).
-                            0.90 + 0.08 * lev
-                        } else if !probe.is_common && !cand.is_phrase {
-                            // High-precision fuzzy phonetic match for non-common spoken words or
-                            // multi-word splits targeting a single compound/branch/brand token
-                            // (e.g. "Sentry oni 3GS" -> "santioni-threejs", "Sentry oni" -> "santioni"),
-                            // never matching 2-word UI phrases like "Ask anything".
-                            let p_jw = strsim::jaro_winkler(&probe.phon, &cand_phon);
-                            let p_lev = strsim::normalized_levenshtein(&probe.phon, &cand_phon);
-                            let jw_floor = if p_jw >= 0.92 && p_lev >= 0.80 {
-                                0.74
-                            } else {
-                                0.80
-                            };
-                            if p_jw >= 0.88 && p_lev >= 0.75 && jw >= jw_floor && lev >= 0.65 {
-                                0.88
-                            } else {
-                                0.0
-                            }
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    };
-
-                    // Voiced/unvoiced consonant twin match (handles "wire card" <-> "wireguard",
-                    // "curb bros" <-> "kerberos", "sub a base" <-> "supabase") with tight edit floor.
-                    let voiced_score = if probe.phon.len() >= 3
-                        && !cand_voiced.is_empty()
-                        && probe.voiced == cand_voiced
-                        && jw >= 0.82
-                        && lev >= 0.65
-                    {
-                        0.91
-                    } else {
-                        0.0
-                    };
-
-                    // Soundex agreement backed by strong edit similarity (non-common unigrams only).
-                    let soundex_boost = if probe.word_count == 1
-                        && !probe.is_common
-                        && !cand.is_phrase
-                        && cand_alpha.len() >= 4
-                        && natural::phonetics::soundex(&probe.norm, &cand_alpha)
-                        && jw >= 0.82
-                        && lev >= 0.65
-                    {
-                        0.88
-                    } else {
-                        0.0
-                    };
-
-                    let lexical =
-                        if jw >= 0.88 && lev >= 0.70 && !(cand.is_phrase && probe.is_common) {
-                            jw * 0.6 + lev * 0.4
-                        } else if alpha_jw >= 0.90 && strongly_branded && lev >= 0.65 {
-                            alpha_jw * 0.90
-                        } else {
-                            0.0
-                        };
-
-                    lexical.max(phon_score).max(voiced_score).max(soundex_boost)
-                }
-            };
-
-            let base_score = normal_base_score.max(repeated_gibberish_score);
-
+        // Helper closure to finalize a positive `base_score` for `probe_idx`.
+        let mut consider = |probe_idx: usize, probe: &SpokenProbe, base_score: f64| {
             if base_score <= 0.0 {
-                continue;
+                return;
             }
-
             let mut total = base_score;
             if distinctive {
                 total += 0.04;
@@ -3617,15 +4214,10 @@ pub fn match_screen_terms_detailed(
                 total += 0.03;
             }
             if probe.word_count >= 3 && !probe.edges_common && distinctive && !cand.is_phrase {
-                // Prefer matching a full 3-word non-common spoken split against a single
-                // distinctive compound/branch token (e.g. "Sentry oni 3GS" -> "santioni-threejs")
-                // without letting a trigram starting/ending with a common verb ("says Santoni 3js")
-                // swallow the verb.
                 total += 0.07;
             } else if probe.word_count >= 2 && !(probe.word_count >= 3 && probe.edges_common) {
                 total += 0.03;
             }
-            let cand_words = cand.surface.split_whitespace().count();
             if cand_words == probe.word_count {
                 total += 0.01;
             }
@@ -3637,7 +4229,6 @@ pub fn match_screen_terms_detailed(
             };
 
             if total >= threshold {
-                // Only mark `auto_replace` for strictly unambiguous rescues (never common spoken unigrams).
                 let auto_replace = !cand_is_common
                     && base_score >= 0.87
                     && total >= 0.93
@@ -3646,12 +4237,270 @@ pub fn match_screen_terms_detailed(
                         || (strongly_branded && cand.in_active));
 
                 if best.is_none_or(|(s, _, _)| total > s) {
-                    best = Some((total, probe, auto_replace));
+                    best = Some((total, probe_idx, auto_replace));
+                }
+            }
+        };
+
+        // 3a. Normal path: ONLY probes sharing the exact same starting voiced sound.
+        for &probe_idx in normal_bucket {
+            let probe = &probes[probe_idx];
+
+            // 1. Never expand a single spoken word into a 2-word screen phrase unless the
+            // normalized letters are literally identical (prevents "work" -> "QA Work" and
+            // "replaced" -> "release ID").
+            if probe.word_count == 1 && cand.is_phrase && probe.norm != cand_norm {
+                continue;
+            }
+
+            let max_len = probe.norm.len().max(cand_norm.len()) as f64;
+            let min_len = probe.norm.len().min(cand_norm.len()) as f64;
+            let exact_3phon = probe.phon == cand_phon && probe.phon.len() >= 3;
+            let min_ratio = if exact_3phon {
+                0.55
+            } else if probe.word_count == 1 {
+                0.70
+            } else {
+                0.62
+            };
+            if min_len / max_len < min_ratio {
+                continue;
+            }
+
+            // 3. Protect common everyday spoken English words ("work", "around", "meant",
+            // "take", "also", "reason", "build", "published", "workflow", "clearly", "replaced"):
+            // NEVER match a common spoken unigram to a random screen word — ONLY allow an exact
+            // normalized casing upgrade or a near-identical strongly branded identifier (e.g. "tripod" -> "Tripo3D").
+            if probe.word_count == 1 && probe.is_common {
+                if probe.norm == cand_norm {
+                    if strongly_branded && probe.spoken_orig != cand.surface {
+                        consider(probe_idx, probe, 1.0);
+                    }
+                } else if strongly_branded && (probe.mask & cand_mask).count_ones() >= 2 {
+                    let jw_guard = fast_jaro_winkler(&probe.norm, cand_norm);
+                    if jw_guard >= 0.90 {
+                        let lev_guard = fast_normalized_levenshtein(&probe.norm, cand_norm);
+                        if lev_guard >= 0.70 {
+                            let alpha_jw = if probe.alpha.len() >= 4 {
+                                let ca = cand_alpha_cache.get_or_insert_with(|| {
+                                    cand_norm
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphabetic())
+                                        .collect()
+                                });
+                                if ca.len() >= 4 {
+                                    fast_jaro_winkler(&probe.alpha, ca)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            };
+                            let phon_score = if !probe.phon.is_empty()
+                                && probe.phon == cand_phon
+                                && ((probe.phon.len() >= 3
+                                    && (jw_guard >= 0.62 || lev_guard >= 0.45))
+                                    || (probe.phon.len() == 2
+                                        && jw_guard >= 0.78
+                                        && lev_guard >= 0.60))
+                            {
+                                0.90 + 0.08 * lev_guard
+                            } else {
+                                0.0
+                            };
+                            let lexical =
+                                if jw_guard >= 0.88 && lev_guard >= 0.70 && !cand.is_phrase {
+                                    jw_guard * 0.6 + lev_guard * 0.4
+                                } else if alpha_jw >= 0.90 && lev_guard >= 0.65 {
+                                    alpha_jw * 0.90
+                                } else {
+                                    0.0
+                                };
+                            consider(probe_idx, probe, lexical.max(phon_score));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if probe.norm == cand_norm {
+                if strongly_branded && probe.spoken_orig != cand.surface {
+                    consider(probe_idx, probe, 1.0);
+                } else if distinctive
+                    && !cand_is_common
+                    && !probe.is_common
+                    && probe.spoken_orig != cand.surface
+                {
+                    consider(probe_idx, probe, 1.0);
+                } else if cand.is_phrase && !probe.spoken_orig.eq_ignore_ascii_case(&cand.surface) {
+                    consider(probe_idx, probe, 0.98);
+                }
+                continue;
+            }
+
+            // Ultra-cheap 32-bit char overlap pre-filter before running JW/Levenshtein.
+            if probe.phon != cand_phon && (probe.mask & cand_mask).count_ones() < 2 {
+                continue;
+            }
+
+            let jw = fast_jaro_winkler(&probe.norm, cand_norm);
+            let lev = fast_normalized_levenshtein(&probe.norm, cand_norm);
+
+            let alpha_jw = if strongly_branded && probe.alpha.len() >= 4 {
+                let ca = cand_alpha_cache.get_or_insert_with(|| {
+                    cand_norm
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .collect()
+                });
+                if ca.len() >= 4 {
+                    fast_jaro_winkler(&probe.alpha, ca)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let phon_score = if !probe.phon.is_empty() && !cand_phon.is_empty() {
+                let exact_phon_ok = if probe.phon == cand_phon {
+                    if probe.phon.len() >= 3 {
+                        jw >= 0.62 || lev >= 0.45
+                    } else if probe.phon.len() == 2 {
+                        jw >= 0.78 && lev >= 0.60
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if exact_phon_ok {
+                    0.90 + 0.08 * lev
+                } else if !probe.is_common && !cand.is_phrase && jw >= 0.74 && lev >= 0.65 {
+                    let p_jw = fast_jaro_winkler(&probe.phon, &cand_phon);
+                    if p_jw >= 0.88 {
+                        let p_lev = fast_normalized_levenshtein(&probe.phon, &cand_phon);
+                        let jw_floor = if p_jw >= 0.92 && p_lev >= 0.80 {
+                            0.74
+                        } else {
+                            0.80
+                        };
+                        if p_lev >= 0.75 && jw >= jw_floor {
+                            0.88
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let voiced_score = if probe.phon.len() >= 3
+                && !cand_voiced.is_empty()
+                && probe.voiced == cand_voiced
+                && jw >= 0.82
+                && lev >= 0.65
+            {
+                0.91
+            } else {
+                0.0
+            };
+
+            let soundex_boost = if probe.word_count == 1
+                && !probe.is_common
+                && !cand.is_phrase
+                && jw >= 0.82
+                && lev >= 0.65
+            {
+                let ca = cand_alpha_cache.get_or_insert_with(|| {
+                    cand_norm
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .collect()
+                });
+                if ca.len() >= 4 && natural::phonetics::soundex(&probe.norm, ca) {
+                    0.88
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let lexical = if jw >= 0.88 && lev >= 0.70 && !(cand.is_phrase && probe.is_common) {
+                jw * 0.6 + lev * 0.4
+            } else if alpha_jw >= 0.90 && strongly_branded && lev >= 0.65 {
+                alpha_jw * 0.90
+            } else {
+                0.0
+            };
+
+            consider(
+                probe_idx,
+                probe,
+                lexical.max(phon_score).max(voiced_score).max(soundex_boost),
+            );
+        }
+
+        // 3b. Repeated active-screen OOV/gibberish phonetic rescue tier:
+        // ONLY runs for candidates appearing >= 2 times in the active window against the tiny
+        // `gibberish_probes` subset (typically 0-15 probes).
+        if cand_repeated_eligible && !gibberish_probes.is_empty() {
+            for &probe_idx in &gibberish_probes {
+                let probe = &probes[probe_idx];
+                if (probe.word_count == 1 && cand.is_phrase) || probe.norm == cand_norm {
+                    continue;
+                }
+                let max_len = probe.norm.len().max(cand_norm.len()) as f64;
+                let min_len = probe.norm.len().min(cand_norm.len()) as f64;
+                if min_len / max_len < 0.62 || (probe.mask & cand_mask).count_ones() < 2 {
+                    continue;
+                }
+
+                let jw = fast_jaro_winkler(&probe.norm, cand_norm);
+                if jw < 0.72 {
+                    continue;
+                }
+                let lev = fast_normalized_levenshtein(&probe.norm, cand_norm);
+                if lev < 0.55 {
+                    continue;
+                }
+                let phon_sim = weighted_phonetic_similarity(&probe.pron, &cand_pron);
+
+                let p_min = probe.pron.len().min(cand_pron.len());
+                let p_max = probe.pron.len().max(cand_pron.len());
+                let path_a = pronunciation_starts_compatible(&probe.pron, &cand_pron)
+                    && ((p_min >= 3 && phon_sim >= 0.82 && lev >= 0.55)
+                        || (p_min == 2 && p_max >= 3 && phon_sim >= 0.82 && lev >= 0.65)
+                        || (p_min == 2 && p_max == 2 && phon_sim >= 0.99 && lev >= 0.58));
+
+                let single_leading_drop = (cand_norm.len() == probe.norm.len() + 1
+                    && cand_norm.ends_with(&probe.norm))
+                    || (probe.norm.len() == cand_norm.len() + 1 && probe.norm.ends_with(cand_norm));
+                let same_tail_pron = probe.pron.len() >= 3
+                    && cand_pron.len() >= 3
+                    && probe.pron.as_bytes()[1..] == cand_pron.as_bytes()[1..];
+                let path_b = min_len >= 4.0
+                    && ((single_leading_drop && lev >= 0.74) || (same_tail_pron && lev >= 0.71));
+
+                if path_a || path_b {
+                    let repeat_bonus = if cand_active_family_count >= 3 {
+                        0.02
+                    } else {
+                        0.0
+                    };
+                    consider(probe_idx, probe, 0.88 + 0.04 * phon_sim + repeat_bonus);
                 }
             }
         }
 
-        if let Some((score, probe, auto_replace)) = best {
+        if let Some((score, probe_idx, auto_replace)) = best {
+            let probe = &probes[probe_idx];
             raw_matches.push(RawMatch {
                 spoken: probe.spoken_orig.clone(),
                 screen_term: cand.surface.clone(),
@@ -3712,7 +4561,122 @@ pub fn match_screen_terms_detailed(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.spoken.len().cmp(&a.spoken.len()))
     });
-    out
+
+    let repeated_terms = if compute_repeated {
+        let mut excluded_norms: HashSet<String> =
+            HashSet::with_capacity(spoken_tokens.len() + out.len());
+        for tok in &spoken_tokens {
+            let n = normalize_for_matching(&tok.clean);
+            if n.len() >= 3 {
+                excluded_norms.insert(n);
+            }
+        }
+        for m in &out {
+            let n = normalize_for_matching(&m.screen_term);
+            if n.len() >= 3 {
+                excluded_norms.insert(n);
+            }
+        }
+
+        struct RepPick<'a> {
+            surface: &'a str,
+            count: u32,
+            strongly_branded: bool,
+            distinctive: bool,
+        }
+
+        let mut best_by_norm: HashMap<&str, RepPick<'_>> = HashMap::new();
+        for cand in cand_map.values() {
+            if cand.active_count == 0 || cand.is_common {
+                continue;
+            }
+            let total_active = active_family_counts
+                .get(cand.norm.as_str())
+                .copied()
+                .unwrap_or(0);
+            if total_active < 2 || excluded_norms.contains(cand.norm.as_str()) {
+                continue;
+            }
+            let s = cand.surface.as_str();
+            if s.len() > 32 || s.contains('/') || s.contains('\\') || s.contains("://") {
+                continue;
+            }
+            if cand.is_phrase {
+                let first_w = s.split_whitespace().next().unwrap_or("");
+                let mut fbuf = [0u8; 64];
+                let f_owned;
+                let fl = match to_ascii_lower_stack(first_w, &mut fbuf) {
+                    Some(v) => v,
+                    None => {
+                        f_owned = first_w.to_ascii_lowercase();
+                        f_owned.as_str()
+                    }
+                };
+                if is_common_english_word(fl) || REPEATED_SCREEN_NOISE_SET.contains(fl) {
+                    continue;
+                }
+            } else {
+                let mut lbuf = [0u8; 64];
+                let l_owned;
+                let low = match to_ascii_lower_stack(s, &mut lbuf) {
+                    Some(v) => v,
+                    None => {
+                        l_owned = s.to_ascii_lowercase();
+                        l_owned.as_str()
+                    }
+                };
+                if REPEATED_SCREEN_NOISE_SET.contains(low) {
+                    continue;
+                }
+            }
+            let sb = is_strongly_branded(s);
+            match best_by_norm.get_mut(cand.norm.as_str()) {
+                Some(existing) => {
+                    if (sb && !existing.strongly_branded)
+                        || (cand.distinctive && !existing.distinctive)
+                        || (!cand.is_phrase && existing.surface.contains(' '))
+                    {
+                        existing.surface = s;
+                        existing.strongly_branded |= sb;
+                        existing.distinctive |= cand.distinctive;
+                    }
+                }
+                None => {
+                    best_by_norm.insert(
+                        cand.norm.as_str(),
+                        RepPick {
+                            surface: s,
+                            count: total_active,
+                            strongly_branded: sb,
+                            distinctive: cand.distinctive,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut ranked: Vec<RepPick<'_>> = best_by_norm.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.strongly_branded.cmp(&a.strongly_branded))
+                .then_with(|| b.distinctive.cmp(&a.distinctive))
+                .then_with(|| b.surface.len().cmp(&a.surface.len()))
+                .then_with(|| a.surface.cmp(b.surface))
+        });
+        ranked
+            .into_iter()
+            .take(MAX_REPEATED_SCREEN_TERMS)
+            .map(|r| r.surface.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    ScreenContextAnalysis {
+        matches: out,
+        repeated_terms,
+    }
 }
 
 /// Build a compact `<context>` visible-screen snippet up to `max_chars` that prioritizes:
@@ -6803,5 +7767,31 @@ u6: ryoku and archcraft with elixir are super nice
             !single_msg.contains("Repeated terms on screen"),
             "single-occurrence words (even mirrored in screen_context) must NOT produce Repeated terms on screen:\n{single_msg}"
         );
+
+        // 6. Single-pass `analyze_screen_context` matches `match_screen_terms_for_context`
+        //    and produces repeated active-window terms without a second corpus pass.
+        let analysis = analyze_screen_context("I installed cash and omarki today", Some(&ctx));
+        assert!(
+            analysis
+                .matches
+                .iter()
+                .any(|m| m.screen_term.eq_ignore_ascii_case("omarchy") && m.auto_replace),
+            "expected omarchy in single-pass analysis, got {:?}",
+            analysis.matches
+        );
+        assert!(
+            analysis
+                .repeated_terms
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("cachyos")),
+            "expected cachyos in single-pass repeated_terms, got {:?}",
+            analysis.repeated_terms
+        );
+        // Verify single-pass phonetic_key matches all digraph rules cleanly.
+        assert_eq!(phonetic_key("cachyos"), "kXs");
+        assert_eq!(phonetic_key("cash os"), "kXs");
+        assert_eq!(phonetic_key("ghostty"), "ost");
+        assert_eq!(phonetic_key("santioni-threejs"), "sntn3gs");
+        assert_eq!(phonetic_key("Neur0map"), "nrmp");
     }
 }

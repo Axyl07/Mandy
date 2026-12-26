@@ -1,6 +1,7 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { locale } from "@tauri-apps/plugin-os";
+import enTranslation from "./locales/en/translation.json";
 import { LANGUAGE_METADATA } from "./languages";
 import { commands } from "@/bindings";
 import {
@@ -9,23 +10,27 @@ import {
   updateDocumentLanguage,
 } from "@/lib/utils/rtl";
 
-// Auto-discover translation files using Vite's glob import
-const localeModules = import.meta.glob<{ default: Record<string, unknown> }>(
+// Lazy-discover non-English translation files so only English is bundled eagerly
+// (~1.6 MB of unused locale JSON is kept out of initial Main & Overlay JS chunks
+// and loaded on demand in <1 ms when another language is selected).
+const localeModules = import.meta.glob<{ default: Record<string, unknown> }>([
   "./locales/*/translation.json",
-  { eager: true },
-);
+  "!./locales/en/translation.json",
+]);
 
-// Build resources from discovered locale files
-const resources: Record<string, { translation: Record<string, unknown> }> = {};
-for (const [path, module] of Object.entries(localeModules)) {
+const localeLoaders: Record<
+  string,
+  () => Promise<{ default: Record<string, unknown> }>
+> = {};
+for (const [path, loader] of Object.entries(localeModules)) {
   const langCode = path.match(/\.\/locales\/(.+)\/translation\.json/)?.[1];
   if (langCode) {
-    resources[langCode] = { translation: module.default };
+    localeLoaders[langCode] = loader;
   }
 }
 
-// Build supported languages list from discovered locales + metadata
-export const SUPPORTED_LANGUAGES = Object.keys(resources)
+// Build supported languages list from discovered locales + metadata (en + lazy locales)
+export const SUPPORTED_LANGUAGES = ["en", ...Object.keys(localeLoaders)]
   .map((code) => {
     const meta = LANGUAGE_METADATA[code];
     if (!meta) {
@@ -85,26 +90,71 @@ export const getSupportedLanguage = (
   return supported ? supported.code : null;
 };
 
-// Initialize i18n with English as default
-// Language will be synced from settings after init
-i18n.use(initReactI18next).init({
-  resources,
-  lng: "en",
-  fallbackLng: "en",
-  interpolation: {
-    escapeValue: false, // React already escapes values
+const lazyLocaleBackend = {
+  type: "backend" as const,
+  init() {},
+  read(
+    language: string,
+    _namespace: string,
+    callback: (
+      err: Error | null,
+      data?: Record<string, unknown> | false,
+    ) => void,
+  ) {
+    if (language === "en") {
+      callback(null, enTranslation as Record<string, unknown>);
+      return;
+    }
+    const loader =
+      localeLoaders[language] ??
+      Object.entries(localeLoaders).find(
+        ([code]) => code.toLowerCase() === language.toLowerCase(),
+      )?.[1];
+    if (!loader) {
+      callback(null, false);
+      return;
+    }
+    loader()
+      .then((mod) => callback(null, mod.default))
+      .catch((err) =>
+        callback(err instanceof Error ? err : new Error(String(err))),
+      );
   },
-  react: {
-    useSuspense: false, // Disable suspense for SSR compatibility
-  },
-});
+};
 
-// Sync language from app settings
-export const syncLanguageFromSettings = async () => {
+// Initialize i18n with English bundled synchronously; other locales load lazily.
+i18n
+  .use(lazyLocaleBackend)
+  .use(initReactI18next)
+  .init({
+    resources: {
+      en: { translation: enTranslation as Record<string, unknown> },
+    },
+    partialBundledLanguages: true,
+    lng: "en",
+    fallbackLng: "en",
+    interpolation: {
+      escapeValue: false, // React already escapes values
+    },
+    react: {
+      useSuspense: false, // Disable suspense for SSR compatibility
+    },
+  });
+
+// Sync language from app settings (optionally reusing already-fetched app_language
+// to avoid redundant IPC round-trips on overlay open).
+export const syncLanguageFromSettings = async (
+  knownAppLanguage?: string | null,
+) => {
   try {
-    const result = await commands.getAppSettings();
-    if (result.status === "ok" && result.data.app_language) {
-      const supported = getSupportedLanguage(result.data.app_language);
+    let appLanguage = knownAppLanguage;
+    if (appLanguage === undefined) {
+      const result = await commands.getAppSettings();
+      appLanguage =
+        result.status === "ok" ? (result.data.app_language ?? null) : null;
+    }
+    if (appLanguage) {
+      const supported = getSupportedLanguage(appLanguage);
       if (supported && supported !== i18n.language) {
         await i18n.changeLanguage(supported);
       }

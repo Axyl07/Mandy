@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -15,27 +17,53 @@ import {
 import "./App.css";
 import SecureInputWarning from "./components/SecureInputWarning";
 import Footer from "./components/footer";
-import { OnboardingFlow } from "./components/onboarding/OnboardingFlow";
-import ModelMigration from "./components/onboarding/ModelMigration";
-import {
-  ReplaceModel,
-  ReturningPermissions,
-} from "./components/onboarding/StandaloneScreens";
 import {
   clearOnboardingProgress,
   type OnboardingStep as OnboardingPreviewStep,
 } from "./components/onboarding/onboardingStore";
-import { DebugSettings, ModelsSettings } from "./components/settings";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileDropOverlay } from "./components/FileDropOverlay";
 import { Sidebar, SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
-import { WhatsNewGate } from "./components/whats-new";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
 import { commands } from "@/bindings";
 import { deleteRetiredModel } from "@/lib/models/retired";
 import { NoticePanel } from "@/components/notices/NoticePanel";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
+
+const OnboardingFlow = lazy(() =>
+  import("./components/onboarding/OnboardingFlow").then((m) => ({
+    default: m.OnboardingFlow,
+  })),
+);
+const ModelMigration = lazy(
+  () => import("./components/onboarding/ModelMigration"),
+);
+const ReplaceModel = lazy(() =>
+  import("./components/onboarding/StandaloneScreens").then((m) => ({
+    default: m.ReplaceModel,
+  })),
+);
+const ReturningPermissions = lazy(() =>
+  import("./components/onboarding/StandaloneScreens").then((m) => ({
+    default: m.ReturningPermissions,
+  })),
+);
+const DebugSettings = lazy(() =>
+  import("./components/settings/debug/DebugSettings").then((m) => ({
+    default: m.DebugSettings,
+  })),
+);
+const ModelsSettings = lazy(() =>
+  import("./components/settings/models/ModelsSettings").then((m) => ({
+    default: m.ModelsSettings,
+  })),
+);
+const WhatsNewGate = lazy(() =>
+  import("./components/whats-new").then((m) => ({
+    default: m.WhatsNewGate,
+  })),
+);
 
 // flow is first-run onboarding; the rest are single screens for returning users.
 type OnboardingStep =
@@ -358,7 +386,7 @@ function App() {
 
   return (
     <>
-      {content}
+      <Suspense fallback={null}>{content}</Suspense>
       <NoticePanel />
     </>
   );

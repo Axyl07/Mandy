@@ -17,9 +17,12 @@ pub struct AudioVisualiser {
     window: Vec<f32>,
     bucket_ranges: Vec<(usize, usize)>,
     fft_input: Vec<Complex32>,
+    fft_scratch: Vec<Complex32>,
     noise_floor: Vec<f32>,
     buffer: Vec<f32>,
     window_size: usize,
+    inv_window_size: f32,
+    window_db_offset: f32,
     buckets: usize,
 }
 
@@ -33,6 +36,7 @@ impl AudioVisualiser {
     ) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(window_size);
+        let scratch_len = fft.get_inplace_scratch_len();
 
         // Pre-compute Hann window
         let window: Vec<f32> = (0..window_size)
@@ -76,9 +80,12 @@ impl AudioVisualiser {
             window,
             bucket_ranges,
             fft_input: vec![Complex32::new(0.0, 0.0); window_size],
+            fft_scratch: vec![Complex32::new(0.0, 0.0); scratch_len],
             noise_floor: vec![-40.0; buckets], // Initialize to reasonable noise floor
             buffer: Vec::with_capacity(window_size * 2),
             window_size,
+            inv_window_size: 1.0 / window_size as f32,
+            window_db_offset: 20.0 * (window_size as f32).log10(),
             buckets,
         }
     }
@@ -96,37 +103,43 @@ impl AudioVisualiser {
         let window_samples = &self.buffer[..self.window_size];
 
         // Remove DC component
-        let mean = window_samples.iter().sum::<f32>() / self.window_size as f32;
+        let mean = window_samples.iter().sum::<f32>() * self.inv_window_size;
 
         // Apply window function and prepare FFT input
-        for (i, &sample) in window_samples.iter().enumerate() {
-            let windowed_sample = (sample - mean) * self.window[i];
-            self.fft_input[i] = Complex32::new(windowed_sample, 0.0);
+        for ((dst, &sample), &win) in self
+            .fft_input
+            .iter_mut()
+            .zip(window_samples.iter())
+            .zip(self.window.iter())
+        {
+            *dst = Complex32::new((sample - mean) * win, 0.0);
         }
 
-        // Perform FFT
-        self.fft.process(&mut self.fft_input);
+        // Perform FFT using pre-allocated scratch buffer (zero heap allocations per frame)
+        self.fft
+            .process_with_scratch(&mut self.fft_input, &mut self.fft_scratch);
 
         // Compute power spectrum and bucket levels
         let mut buckets = vec![0.0; self.buckets];
+        let half_fft = self.fft_input.len() / 2;
+        const INV_DB_RANGE: f32 = 1.0 / (DB_MAX - DB_MIN);
 
         for (bucket_idx, &(start_bin, end_bin)) in self.bucket_ranges.iter().enumerate() {
-            if start_bin >= end_bin || end_bin > self.fft_input.len() / 2 {
+            if start_bin >= end_bin || end_bin > half_fft {
                 continue;
             }
 
-            // Calculate average power in this frequency range
-            let mut power_sum = 0.0;
-            for bin_idx in start_bin..end_bin {
-                let magnitude = self.fft_input[bin_idx].norm();
-                power_sum += magnitude * magnitude;
+            // Calculate average power in this frequency range using `norm_sqr()` (avoids sqrt)
+            let mut power_sum = 0.0_f32;
+            for c in &self.fft_input[start_bin..end_bin] {
+                power_sum += c.norm_sqr();
             }
 
             let avg_power = power_sum / (end_bin - start_bin) as f32;
 
-            // Convert to dB with proper scaling
+            // Convert to dB: 20*log10(sqrt(avg_power)/N) == 10*log10(avg_power) - 20*log10(N)
             let db = if avg_power > 1e-12 {
-                20.0 * (avg_power.sqrt() / self.window_size as f32).log10()
+                10.0 * avg_power.log10() - self.window_db_offset
             } else {
                 -80.0 // Very low floor for zero power
             };
@@ -139,13 +152,15 @@ impl AudioVisualiser {
             }
 
             // Map configurable dB range to 0-1 with gain and curve shaping
-            let normalized = ((db - DB_MIN) / (DB_MAX - DB_MIN)).clamp(0.0, 1.0);
+            let normalized = ((db - DB_MIN) * INV_DB_RANGE).clamp(0.0, 1.0);
             buckets[bucket_idx] = (normalized * GAIN).powf(CURVE_POWER).clamp(0.0, 1.0);
         }
 
         // Apply light smoothing to reduce jitter
-        for i in 1..buckets.len() - 1 {
-            buckets[i] = buckets[i] * 0.7 + buckets[i - 1] * 0.15 + buckets[i + 1] * 0.15;
+        if buckets.len() > 2 {
+            for i in 1..buckets.len() - 1 {
+                buckets[i] = buckets[i] * 0.7 + buckets[i - 1] * 0.15 + buckets[i + 1] * 0.15;
+            }
         }
 
         // Clear processed samples from buffer

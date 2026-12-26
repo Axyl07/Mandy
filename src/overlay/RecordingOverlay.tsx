@@ -113,15 +113,15 @@ const RecordingOverlay: React.FC = () => {
           setStreamText({ committed: "", tentative: "" });
         }
 
-        await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
+        // Single IPC round-trip reads both overlay placement and app language
+        // instead of two sequential `getAppSettings()` calls before reveal.
         try {
           const settings = await commands.getAppSettings();
           if (settings.status === "ok") {
             setPosition(
               settings.data.overlay_position === "top" ? "top" : "bottom",
             );
+            await syncLanguageFromSettings(settings.data.app_language ?? null);
           }
         } catch {
           // Keep the previous/default placement if settings can't be read.

@@ -1,30 +1,138 @@
-use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use strsim::levenshtein;
 
-/// Builds an n-gram string by cleaning and concatenating words
-///
-/// Strips punctuation from each word, lowercases, and joins without spaces.
-/// This allows matching "Charge B" against "ChargeBee".
-fn build_ngram(words: &[&str]) -> String {
-    words
-        .iter()
-        .map(|w| build_match_key(w))
-        .collect::<Vec<_>>()
-        .concat()
+/// Builds an n-gram string by cleaning and concatenating words into a reusable buffer.
+fn build_ngram_into(words: &[&str], out: &mut String) {
+    out.clear();
+    for &w in words {
+        if w.is_ascii() {
+            for &b in w.as_bytes() {
+                if b.is_ascii_alphanumeric() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        } else {
+            for c in w.chars().filter(|c| c.is_alphanumeric()) {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
 }
 
 fn build_match_key(word: &str) -> String {
-    word.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    let mut out = String::with_capacity(word.len());
+    build_ngram_into(&[word], &mut out);
+    out
+}
+
+/// Zero-allocation stack American Soundex code matching `natural::phonetics::soundex`
+/// for ASCII alphabetic keys.
+#[inline]
+fn ascii_soundex_code(s: &str) -> [u8; 4] {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return *b"0000";
+    }
+    #[inline]
+    fn code_of(b: u8) -> u8 {
+        match b.to_ascii_lowercase() {
+            b'b' | b'f' | b'p' | b'v' => b'1',
+            b'c' | b'g' | b'j' | b'k' | b'q' | b's' | b'x' | b'z' => b'2',
+            b'd' | b't' => b'3',
+            b'l' => b'4',
+            b'm' | b'n' => b'5',
+            b'r' => b'6',
+            _ => 0,
+        }
+    }
+    let mut out = [b'0'; 4];
+    out[0] = bytes[0].to_ascii_uppercase();
+    let mut prev = code_of(bytes[0]);
+    let mut pos = 1usize;
+    for &b in &bytes[1..] {
+        let c = code_of(b);
+        if c != 0 {
+            if c != prev {
+                out[pos] = c;
+                pos += 1;
+                if pos == 4 {
+                    break;
+                }
+            }
+            prev = c;
+        } else if !matches!(b.to_ascii_lowercase(), b'h' | b'w') {
+            prev = 0;
+        }
+    }
+    out
+}
+
+/// Zero-allocation stack-buffered Levenshtein distance for ASCII strings up to 63 bytes,
+/// with early row-minimum abort once distance exceeds `max_dist`.
+#[inline]
+fn fast_ascii_levenshtein_bounded(a: &[u8], b: &[u8], max_dist: usize) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if a == b {
+        return 0;
+    }
+    if m.abs_diff(n) > max_dist {
+        return max_dist + 1;
+    }
+    if m > 63 || n > 63 {
+        return levenshtein(
+            std::str::from_utf8(a).unwrap_or(""),
+            std::str::from_utf8(b).unwrap_or(""),
+        );
+    }
+    let mut prev = [0usize; 64];
+    let mut curr = [0usize; 64];
+    for j in 0..=n {
+        prev[j] = j;
+    }
+    for i in 1..=m {
+        curr[0] = i;
+        let ai = a[i - 1];
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(ai != b[j - 1]);
+            let val = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        prev[..=n].copy_from_slice(&curr[..=n]);
+    }
+    prev[n]
 }
 
 struct CustomWordMatchKey {
     word_index: usize,
     key: String,
+    key_len: usize,
+    is_alpha: bool,
+    soundex_code: [u8; 4],
+    char_mask: u32,
+}
+
+#[inline]
+fn ascii_key_mask(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for &b in s.as_bytes() {
+        if b.is_ascii_lowercase() {
+            mask |= 1u32 << (b - b'a');
+        } else if b.is_ascii_digit() {
+            mask |= 1u32 << (26 + ((b - b'0') % 6));
+        }
+    }
+    mask
 }
 
 fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWordMatchKey> {
@@ -36,18 +144,42 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
     // scripts. Unicode custom words remain available to models that accept
     // them as native decode prompts; they are simply skipped by this fallback.
     if is_supported_fuzzy_key(&primary_key) {
+        let is_alpha = supports_soundex(&primary_key);
+        let soundex_code = if is_alpha {
+            ascii_soundex_code(&primary_key)
+        } else {
+            [0; 4]
+        };
+        let key_len = primary_key.len();
+        let char_mask = ascii_key_mask(&primary_key);
         keys.push(CustomWordMatchKey {
             word_index,
             key: primary_key.clone(),
+            key_len,
+            is_alpha,
+            soundex_code,
+            char_mask,
         });
     }
 
     if word.contains('&') {
         let expanded_key = build_match_key(&word.replace('&', " and "));
         if is_supported_fuzzy_key(&expanded_key) && expanded_key != primary_key {
+            let is_alpha = supports_soundex(&expanded_key);
+            let soundex_code = if is_alpha {
+                ascii_soundex_code(&expanded_key)
+            } else {
+                [0; 4]
+            };
+            let key_len = expanded_key.len();
+            let char_mask = ascii_key_mask(&expanded_key);
             keys.push(CustomWordMatchKey {
                 word_index,
                 key: expanded_key,
+                key_len,
+                is_alpha,
+                soundex_code,
+                char_mask,
             });
         }
     }
@@ -55,78 +187,102 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
     keys
 }
 
+#[inline]
 fn is_supported_fuzzy_key(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+#[inline]
 fn supports_soundex(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphabetic())
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 /// Finds the best matching custom word for a candidate string
 ///
 /// Uses Levenshtein distance and Soundex phonetic matching to find
 /// the best match above the given threshold.
-///
-/// # Arguments
-/// * `candidate` - The cleaned/lowercased candidate string to match
-/// * `custom_words` - Original custom words (for returning the replacement)
-/// * `custom_word_match_keys` - Normalized custom-word keys for comparison
-/// * `threshold` - Maximum similarity score to accept
-///
-/// # Returns
-/// The best matching custom word and its score, if any match was found
 fn find_best_match<'a>(
     candidate: &str,
     custom_words: &'a [String],
     custom_word_match_keys: &[CustomWordMatchKey],
     threshold: f64,
 ) -> Option<(&'a String, f64)> {
-    if !is_supported_fuzzy_key(candidate) || candidate.chars().count() > 50 {
+    if !is_supported_fuzzy_key(candidate) || candidate.len() > 50 {
         return None;
     }
+
+    let candidate_bytes = candidate.as_bytes();
+    let candidate_len = candidate_bytes.len();
+    let candidate_is_alpha = supports_soundex(candidate);
+    let candidate_soundex = if candidate_is_alpha {
+        ascii_soundex_code(candidate)
+    } else {
+        [0; 4]
+    };
+    let candidate_mask = ascii_key_mask(candidate);
 
     let mut best_match: Option<&String> = None;
     let mut best_score = f64::MAX;
 
     for custom_word_key in custom_word_match_keys {
         // Skip if lengths are too different (optimization + prevents over-matching)
-        // Use percentage-based check: max 25% length difference (prevents n-grams from
-        // matching significantly shorter custom words, e.g., "openaigpt" vs "openai")
-        let candidate_len = candidate.chars().count();
-        let custom_word_len = custom_word_key.key.chars().count();
+        let custom_word_len = custom_word_key.key_len;
         let len_diff = candidate_len.abs_diff(custom_word_len) as f64;
         let max_len = candidate_len.max(custom_word_len) as f64;
-        let max_allowed_diff = (max_len * 0.25).max(2.0); // At least 2 chars difference allowed
+        let max_allowed_diff = (max_len * 0.25).max(2.0);
         if len_diff > max_allowed_diff {
             continue;
         }
 
-        // Calculate Levenshtein distance (normalized by length)
-        let levenshtein_dist = levenshtein(candidate, &custom_word_key.key);
+        // Fast Soundex check using precomputed 4-byte stack codes (zero allocations).
+        let phonetic_match = candidate_is_alpha
+            && custom_word_key.is_alpha
+            && candidate_soundex == custom_word_key.soundex_code;
+
+        // Compute tight upper bound on Levenshtein distance needed to beat `threshold.min(best_score)`.
+        let score_limit = threshold.min(best_score);
+        let max_lev_score = if phonetic_match {
+            score_limit / 0.3
+        } else {
+            score_limit
+        };
+        let max_dist = (max_lev_score * max_len).ceil() as usize;
+
+        // Exact mathematical lower bound on Levenshtein distance via 32-bit char presence masks:
+        // every distinct char present only in `a` (or only in `b`) requires at least one edit.
+        let only_cand = (candidate_mask & !custom_word_key.char_mask).count_ones() as usize;
+        let only_key = (custom_word_key.char_mask & !candidate_mask).count_ones() as usize;
+        if only_cand.max(only_key) > max_dist {
+            continue;
+        }
+
+        let levenshtein_dist = fast_ascii_levenshtein_bounded(
+            candidate_bytes,
+            custom_word_key.key.as_bytes(),
+            max_dist,
+        );
+        if levenshtein_dist > max_dist {
+            continue;
+        }
+
         let levenshtein_score = if max_len > 0.0 {
             levenshtein_dist as f64 / max_len
         } else {
             1.0
         };
 
-        // Soundex is an English/ASCII phonetic algorithm. Numeric terms can
-        // still use edit distance, but must not receive a phonetic boost.
-        let phonetic_match = supports_soundex(candidate)
-            && supports_soundex(&custom_word_key.key)
-            && soundex(candidate, &custom_word_key.key);
-
-        // Combine scores: favor phonetic matches, but also consider string similarity
         let combined_score = if phonetic_match {
-            levenshtein_score * 0.3 // Give significant boost to phonetic matches
+            levenshtein_score * 0.3
         } else {
             levenshtein_score
         };
 
-        // Accept if the score is good enough (configurable threshold)
         if combined_score < threshold && combined_score < best_score {
             best_match = Some(&custom_words[custom_word_key.word_index]);
             best_score = combined_score;
+            if best_score == 0.0 {
+                break;
+            }
         }
     }
 
@@ -134,61 +290,45 @@ fn find_best_match<'a>(
 }
 
 /// Applies custom word corrections to transcribed text using fuzzy matching
-///
-/// This function corrects words in the input text by finding the best matches
-/// from a list of custom words using a combination of:
-/// - Levenshtein distance for string similarity
-/// - Soundex phonetic matching for pronunciation similarity
-/// - N-gram matching for multi-word speech artifacts (e.g., "Charge B" -> "ChargeBee")
-///
-/// # Arguments
-/// * `text` - The input text to correct
-/// * `custom_words` - List of custom words to match against
-/// * `threshold` - Maximum similarity score to accept (0.0 = exact match, 1.0 = any match)
-///
-/// # Returns
-/// The corrected text with custom words applied
 pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -> String {
     if custom_words.is_empty() {
         return text.to_string();
     }
 
-    // Pre-compute normalized comparison keys to avoid repeated allocations.
+    // Pre-compute normalized comparison keys + Soundex codes once.
     let custom_word_match_keys: Vec<CustomWordMatchKey> = custom_words
         .iter()
         .enumerate()
         .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
         .collect();
+    if custom_word_match_keys.is_empty() {
+        return text.to_string();
+    }
 
     let words: Vec<&str> = text.split_whitespace().collect();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(words.len());
+    let mut ngram_buf = String::with_capacity(64);
     let mut i = 0;
 
     while i < words.len() {
         let mut best_match: Option<(usize, &String, f64)> = None;
 
-        // Consider n-grams up to three words and choose the closest match. A
-        // longest-first match can consume a following ordinary word when both
-        // candidates happen to share a Soundex code (for example,
-        // "Charge B, che" matching "ChargeBee").
         for n in (1..=3).rev() {
             if i + n > words.len() {
                 continue;
             }
 
             let ngram_words = &words[i..i + n];
-            // Do not consume across a punctuation boundary. In
-            // "Charge B, che", the comma closes the candidate at "B,".
             if ngram_words[..n.saturating_sub(1)]
                 .iter()
                 .any(|word| !extract_punctuation(word).1.is_empty())
             {
                 continue;
             }
-            let ngram = build_ngram(ngram_words);
+            build_ngram_into(ngram_words, &mut ngram_buf);
 
             if let Some((replacement, score)) =
-                find_best_match(&ngram, custom_words, &custom_word_match_keys, threshold)
+                find_best_match(&ngram_buf, custom_words, &custom_word_match_keys, threshold)
             {
                 let is_better = best_match
                     .as_ref()
@@ -201,13 +341,9 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
 
         if let Some((n, replacement, _)) = best_match {
             let ngram_words = &words[i..i + n];
-            // Extract punctuation from first and last words of the n-gram.
             let (prefix, _) = extract_punctuation(ngram_words[0]);
             let (_, suffix) = extract_punctuation(ngram_words[n - 1]);
-
-            // Preserve case from first word.
             let corrected = preserve_case_pattern(ngram_words[0], replacement);
-
             result.push(format!("{}{}{}", prefix, corrected, suffix));
             i += n;
         } else {
@@ -325,6 +461,31 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
 
 static MULTI_SPACE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
 
+fn build_combined_filler_regex(words: &[&str]) -> Regex {
+    let mut sorted: Vec<&str> = words.to_vec();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+    let alts: Vec<String> = sorted.into_iter().map(regex::escape).collect();
+    Regex::new(&format!(r"(?i)\b(?:{})\b[,.]?", alts.join("|"))).unwrap()
+}
+
+static FILLER_REGEX_UNIVERSAL: Lazy<Regex> =
+    Lazy::new(|| build_combined_filler_regex(UNIVERSAL_FILLER_WORDS));
+static FILLER_REGEX_EN: Lazy<Regex> = Lazy::new(|| {
+    let mut words: Vec<&str> = UNIVERSAL_FILLER_WORDS.to_vec();
+    words.extend_from_slice(gated_filler_words_for_language("en"));
+    build_combined_filler_regex(&words)
+});
+static FILLER_REGEX_DE: Lazy<Regex> = Lazy::new(|| {
+    let mut words: Vec<&str> = UNIVERSAL_FILLER_WORDS.to_vec();
+    words.extend_from_slice(gated_filler_words_for_language("de"));
+    build_combined_filler_regex(&words)
+});
+static FILLER_REGEX_FR: Lazy<Regex> = Lazy::new(|| {
+    let mut words: Vec<&str> = UNIVERSAL_FILLER_WORDS.to_vec();
+    words.extend_from_slice(gated_filler_words_for_language("fr"));
+    build_combined_filler_regex(&words)
+});
+
 /// Collapses repeated words (3+ repetitions) to a single instance.
 /// E.g., "wh wh wh wh" -> "wh", "I I I I" -> "I"
 fn collapse_stutters(text: &str) -> String {
@@ -333,31 +494,36 @@ fn collapse_stutters(text: &str) -> String {
         return text.to_string();
     }
 
-    let mut result: Vec<&str> = Vec::new();
+    let mut result: Vec<&str> = Vec::with_capacity(words.len());
     let mut i = 0;
 
     while i < words.len() {
         let word = words[i];
-        let word_lower = word.to_lowercase();
-
-        if word_lower.chars().all(|c| c.is_alphabetic()) {
-            // Count consecutive repetitions (case-insensitive)
-            let mut count = 1;
-            while i + count < words.len() && words[i + count].to_lowercase() == word_lower {
-                count += 1;
-            }
-
-            // If 3+ repetitions, collapse to single instance
-            if count >= 3 {
+        if word.is_ascii() {
+            if word.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let mut count = 1;
+                while i + count < words.len() && words[i + count].eq_ignore_ascii_case(word) {
+                    count += 1;
+                }
                 result.push(word);
-                i += count;
+                i += if count >= 3 { count } else { 1 };
             } else {
                 result.push(word);
                 i += 1;
             }
         } else {
-            result.push(word);
-            i += 1;
+            let word_lower = word.to_lowercase();
+            if word_lower.chars().all(|c| c.is_alphabetic()) {
+                let mut count = 1;
+                while i + count < words.len() && words[i + count].to_lowercase() == word_lower {
+                    count += 1;
+                }
+                result.push(word);
+                i += if count >= 3 { count } else { 1 };
+            } else {
+                result.push(word);
+                i += 1;
+            }
         }
     }
 
@@ -436,31 +602,40 @@ pub fn remove_filler_words(
         return text.to_string();
     }
 
-    // Build filler patterns from custom list or the built-in tiers
-    let patterns: Vec<Regex> = match custom_filler_words {
-        Some(words) => words
-            .iter()
-            .filter_map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).ok())
-            .collect(),
-        None => UNIVERSAL_FILLER_WORDS
-            .iter()
-            .chain(
-                language
-                    .language()
-                    .map(gated_filler_words_for_language)
-                    .unwrap_or_default(),
-            )
-            .map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).unwrap())
-            .collect(),
-    };
-
-    // Remove filler words
-    let mut filtered = text.to_string();
-    for pattern in &patterns {
-        filtered = remove_filler_matches(&filtered, pattern);
+    match custom_filler_words {
+        Some(words) => {
+            if words.is_empty() {
+                return text.to_string();
+            }
+            let mut sorted: Vec<&str> = words
+                .iter()
+                .map(String::as_str)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if sorted.is_empty() {
+                return text.to_string();
+            }
+            sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+            let alts: Vec<String> = sorted.into_iter().map(regex::escape).collect();
+            if let Ok(re) = Regex::new(&format!(r"(?i)\b(?:{})\b[,.]?", alts.join("|"))) {
+                remove_filler_matches(text, &re)
+            } else {
+                text.to_string()
+            }
+        }
+        None => {
+            let base_lang = language
+                .language()
+                .and_then(|l| l.split(&['-', '_'][..]).next());
+            let pattern: &Regex = match base_lang {
+                Some("en") => &FILLER_REGEX_EN,
+                Some("de") => &FILLER_REGEX_DE,
+                Some("fr") => &FILLER_REGEX_FR,
+                _ => &FILLER_REGEX_UNIVERSAL,
+            };
+            remove_filler_matches(text, pattern)
+        }
     }
-
-    filtered
 }
 
 /// Applies non-filler transcription cleanup.

@@ -24,6 +24,29 @@ export default defineConfig(async () => ({
         main: resolve(__dirname, "index.html"),
         overlay: resolve(__dirname, "src/overlay/index.html"),
       },
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules")) {
+            if (
+              id.includes("/react-markdown/") ||
+              id.includes("/remark") ||
+              id.includes("/micromark") ||
+              id.includes("/mdast") ||
+              id.includes("/hast") ||
+              id.includes("/unist")
+            ) {
+              return "markdown-vendor";
+            }
+            if (id.includes("/i18next/") || id.includes("/react-i18next/")) {
+              return "i18n-vendor";
+            }
+            if (id.includes("/react-dom/") || id.includes("/react/")) {
+              return "react-vendor";
+            }
+          }
+          return undefined;
+        },
+      },
     },
   },
 
