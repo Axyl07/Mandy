@@ -18,6 +18,7 @@ Press a shortcut, speak naturally, and get clean, context-aware text pasted stra
 
 ## Contents
 
+- [Demo Videos](#demo-videos)
 - [How Mandy Works](#how-mandy-works)
 - [Closing the Last Mile Beyond Handy](#closing-the-last-mile-beyond-handy)
 - [Screenshots](#screenshots)
@@ -34,6 +35,31 @@ Press a shortcut, speak naturally, and get clean, context-aware text pasted stra
 - [Verify Release Signatures](#verify-release-signatures)
 - [License](#license)
 - [Acknowledgments](#acknowledgments)
+
+---
+
+## Demo Videos
+
+Interactive walkthrough of Mandy's real UI — 1-click style modes, graded local speech models (`Parakeet`, `Qwen3-ASR`, `Whisper`), managed `llama-server` (`Gemma 3 4B`) + Screen Context controls, live Discord dictation with the floating `RecordingOverlay` and full-display OCR term rescue (`Cash OS` → `cachyos`, `omarki` → `omarchy`, `iperland` → `hyprland`, `one hundred times` → `100x`), and dictation history stats.
+
+<table>
+  <tr>
+    <td width="75%" valign="middle" align="center">
+      <a href="https://github.com/Axyl07/Mandy/releases/download/demo-media/mandy-demo-16x9.mp4">
+        <img src="docs/media/demo-16x9.webp" alt="Mandy animated walkthrough demo in 16:9 widescreen (1920×1080)" width="100%" />
+      </a>
+    </td>
+    <td width="25%" valign="middle" align="center">
+      <a href="https://github.com/Axyl07/Mandy/releases/download/demo-media/mandy-demo-9x16.mp4">
+        <img src="docs/media/demo-9x16.webp" alt="Mandy animated walkthrough demo in 9:16 vertical portrait (1080×1920)" width="100%" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub><strong>16:9 Widescreen</strong> (<code>1920×1080</code> · 30 fps) — <a href="https://github.com/Axyl07/Mandy/releases/download/demo-media/mandy-demo-16x9.mp4">Full 1080p MP4</a> · <a href="docs/media/demo-16x9.mp4">Repo copy</a></sub></td>
+    <td align="center"><sub><strong>9:16 Vertical</strong> (<code>1080×1920</code> · 30 fps) — <a href="https://github.com/Axyl07/Mandy/releases/download/demo-media/mandy-demo-9x16.mp4">Full 1080p MP4</a> · <a href="docs/media/demo-9x16.mp4">Repo copy</a></sub></td>
+  </tr>
+</table>
 
 ---
 
