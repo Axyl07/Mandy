@@ -29,10 +29,10 @@ on:
         type: string
         default: "macos-26"
       macos_x64_runner:
-        description: "Runner for Intel macOS cross-compile (macos-26 or macos-15)"
+        description: "Runner for Intel macOS build (macos-15-intel avoids arm64 capacity queues)"
         required: false
         type: string
-        default: "macos-26"
+        default: "macos-15-intel"
 
 jobs:
   create-release:
@@ -61,7 +61,7 @@ jobs:
         with:
           script: |
             const macArmRunner = '${{ inputs.macos_arm64_runner }}'.trim() || 'macos-26';
-            const macX64Runner = '${{ inputs.macos_x64_runner }}'.trim() || 'macos-26';
+            const macX64Runner = '${{ inputs.macos_x64_runner }}'.trim() || 'macos-15-intel';
             const onlyTarget = '${{ inputs.only_target }}'.trim();
             const all = [
               { platform: macArmRunner, args: '--target aarch64-apple-darwin', target: 'aarch64-apple-darwin' },
@@ -82,7 +82,7 @@ jobs:
           script: |
             const existing = '${{ inputs.existing_release_id }}'.trim();
             if (existing) {
-              return existing;
+              return Number(existing);
             }
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
