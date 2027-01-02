@@ -1235,7 +1235,7 @@ pub fn run(cli_args: CliArgs) {
                 }
                 // Non-TinyASR models benefit from pre-warming GPU device discovery
                 // off the hot path; pure-Rust TinyASR never uses transcribe-cpp.
-                if !crate::tinyasr_models::is_tinyasr_id(&settings.selected_model) {
+                if crate::tinyasr_models::spec_by_id(&settings.selected_model).is_none() {
                     prewarm_compute_devices_once(&app_handle);
                 }
                 memory::trim_freed_memory();

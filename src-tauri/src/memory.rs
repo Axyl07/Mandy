@@ -61,12 +61,7 @@ pub fn trim_freed_memory() {
     // without capping future allocations.
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSizeEx};
-        let _ = SetProcessWorkingSetSizeEx(
-            GetCurrentProcess(),
-            usize::MAX,
-            usize::MAX,
-            windows::Win32::System::Threading::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-        );
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
 

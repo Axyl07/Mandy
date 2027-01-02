@@ -15,7 +15,7 @@ use crate::notices::{Notice, NoticeLevel};
 use crate::overlay::{
     get_monitor_with_cursor_for_native, windows_overlay_bounds_pub, windows_text_scale_factor_pub,
 };
-use crate::settings::{self, AppTheme, OverlayPosition};
+use crate::settings::{self, OverlayPosition, Theme};
 use crate::tray_i18n::get_tray_translations;
 use crate::TranscriptionCoordinator;
 use log::{debug, error};
@@ -156,11 +156,11 @@ fn light_palette() -> Palette {
     }
 }
 
-fn resolve_palette(theme: AppTheme) -> Palette {
+fn resolve_palette(theme: Theme) -> Palette {
     match theme {
-        AppTheme::Light => light_palette(),
-        AppTheme::Dark => dark_palette(),
-        AppTheme::System => {
+        Theme::Light => light_palette(),
+        Theme::Dark => dark_palette(),
+        Theme::System => {
             let is_light = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
                 .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
                 .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
@@ -631,10 +631,10 @@ impl WindowRuntime {
                     u32::from(italic),
                     0,
                     0,
-                    DEFAULT_CHARSET.0 as u32,
-                    OUT_DEFAULT_PRECIS.0 as u32,
-                    CLIP_DEFAULT_PRECIS.0 as u32,
-                    ANTIALIASED_QUALITY.0 as u32,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY,
                     0,
                     w!("Segoe UI"),
                 )

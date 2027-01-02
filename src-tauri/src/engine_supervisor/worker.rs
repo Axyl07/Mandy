@@ -75,7 +75,7 @@ pub fn run() -> i32 {
     let mut backends_initialized = false;
     let mut init_error: Option<String> = None;
 
-    let mut ensure_transcribe_cpp_init =
+    let ensure_transcribe_cpp_init =
         |backends_initialized: &mut bool, init_error: &mut Option<String>| {
             if *backends_initialized {
                 return;
