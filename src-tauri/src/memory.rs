@@ -60,8 +60,8 @@ pub fn trim_freed_memory() {
     // Passing `(usize::MAX, usize::MAX)` (`-1, -1`) empties unneeded pages
     // without capping future allocations.
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSizeEx};
-        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

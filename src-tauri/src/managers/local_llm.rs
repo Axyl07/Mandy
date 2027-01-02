@@ -1636,6 +1636,7 @@ mod tests {
         let args = build_llama_server_args(Path::new("/models/qwen3.gguf"), &cfg);
         assert!(args.contains(&"--parallel".to_string()));
         assert!(args.contains(&"1".to_string()));
+        assert!(args.contains(&"--no-warmup".to_string()));
         assert!(args.contains(&"--reasoning-budget".to_string()));
         assert!(args.contains(&"0".to_string()));
         assert!(args.contains(&"--flash-attn".to_string()));
