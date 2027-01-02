@@ -96,8 +96,10 @@ export const useModelEntries = () => {
     // Regional TinyASR packs that don't cover any of the user's preferred
     // languages stay searchable under "untested" so the default view only
     // highlights matching TinyASR packs without listing 36 unrelated regions.
-    const isRelevantTinyAsr = (e: Entry) =>
-      !isTinyAsrId(e.id) || facts.missing(e.model).length < facts.langs.length;
+    const isRelevantTinyAsr = (e: Entry) => {
+      if (!isTinyAsrId(e.id)) return true;
+      return facts.missing(e.model).length < facts.langs.length;
+    };
     const curated = rest
       .filter((e) => e.kind === "curated" && isRelevantTinyAsr(e))
       .sort(byFit);
