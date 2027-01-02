@@ -1181,6 +1181,17 @@ pub fn run(cli_args: CliArgs) {
                 return Ok(());
             }
 
+            // Lock the Windows UI thread into OLE/STA before any audio/COM code
+            // can call `CoInitializeEx(COINIT_MULTITHREADED)`. Previously this
+            // happened implicitly when `"main"` WebView2 was created eagerly at
+            // boot; with on-demand Settings + the native Win32 overlay, doing
+            // it explicitly here guarantees `tao` / WebView2 window creation
+            // always succeeds even after headless dictation sessions.
+            #[cfg(target_os = "windows")]
+            unsafe {
+                let _ = windows::Win32::System::Ole::OleInitialize(None);
+            }
+
             let mut settings = get_settings(app.handle());
 
             // CLI --debug flag overrides debug_mode and log level (runtime-only, not persisted)
