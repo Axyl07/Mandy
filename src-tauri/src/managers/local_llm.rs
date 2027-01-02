@@ -1336,6 +1336,8 @@ pub fn build_llama_server_args(model_path: &Path, cfg: &LocalLlmConfig) -> Vec<S
         "--parallel".to_string(),
         "1".to_string(),
         "--no-ui".to_string(),
+        // Skip dummy warmup generation at boot so cold start after idle-unload is faster.
+        "--no-warmup".to_string(),
         // Prevent Qwen3/thinking models from spending seconds inside <think> blocks.
         "--reasoning-budget".to_string(),
         "0".to_string(),

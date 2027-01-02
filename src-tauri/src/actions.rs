@@ -623,32 +623,12 @@ impl ShortcutAction for TranscribeAction {
                     // result when it has one (all audio was already fed to it),
                     // otherwise a batch run of the samples. A cancel is surfaced
                     // as an error, so it never starts a batch run.
+                    //
+                    // Keep WAV verification + SQLite history persistence OFF the
+                    // critical paste path: fast models (e.g. TinyASR at ~80 ms)
+                    // shouldn't stall text insertion waiting on disk I/O.
                     let transcription_time = Instant::now();
                     let transcription_result = tm.transcribe_recording(samples);
-
-                    // Await WAV save and verify
-                    let wav_saved = match wav_handle.await {
-                        Ok(Ok(())) => {
-                            match crate::audio_toolkit::verify_wav_file(
-                                &wav_path_for_verify,
-                                sample_count,
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    error!("WAV verification failed: {}", e);
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            error!("Failed to save WAV file: {}", e);
-                            false
-                        }
-                        Err(e) => {
-                            error!("WAV save task panicked: {}", e);
-                            false
-                        }
-                    };
 
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
@@ -714,18 +694,46 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            // Save to history if WAV was saved
-                            if wav_saved {
-                                if let Err(err) = hm.save_entry(
-                                    file_name,
-                                    transcription,
-                                    post_process,
-                                    processed.post_processed_text.clone(),
-                                    processed.post_process_prompt.clone(),
-                                    language,
-                                ) {
-                                    error!("Failed to save history entry: {}", err);
-                                }
+                            // Persist WAV verification + SQLite history entry in the
+                            // background so text reaches the cursor without waiting on disk I/O.
+                            {
+                                let hm_bg = Arc::clone(&hm);
+                                let post_processed_text = processed.post_processed_text.clone();
+                                let post_process_prompt = processed.post_process_prompt.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let wav_saved = match wav_handle.await {
+                                        Ok(Ok(())) => match crate::audio_toolkit::verify_wav_file(
+                                            &wav_path_for_verify,
+                                            sample_count,
+                                        ) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                error!("WAV verification failed: {}", e);
+                                                false
+                                            }
+                                        },
+                                        Ok(Err(e)) => {
+                                            error!("Failed to save WAV file: {}", e);
+                                            false
+                                        }
+                                        Err(e) => {
+                                            error!("WAV save task panicked: {}", e);
+                                            false
+                                        }
+                                    };
+                                    if wav_saved {
+                                        if let Err(err) = hm_bg.save_entry(
+                                            file_name,
+                                            transcription,
+                                            post_process,
+                                            post_processed_text,
+                                            post_process_prompt,
+                                            language,
+                                        ) {
+                                            error!("Failed to save history entry: {}", err);
+                                        }
+                                    }
+                                });
                             }
 
                             // The user's hook only changes what gets pasted;
@@ -869,18 +877,35 @@ impl ShortcutAction for TranscribeAction {
                                 )
                                 .with_detail(err.to_string()),
                             );
-                            // Save entry with empty text so user can retry
-                            if wav_saved {
-                                if let Err(save_err) = hm.save_entry(
-                                    file_name,
-                                    String::new(),
-                                    post_process,
-                                    None,
-                                    None,
-                                    None,
-                                ) {
-                                    error!("Failed to save failed history entry: {}", save_err);
-                                }
+                            // Save entry with empty text in background so user can retry
+                            {
+                                let hm_bg = Arc::clone(&hm);
+                                tauri::async_runtime::spawn(async move {
+                                    let wav_saved = matches!(
+                                        wav_handle.await,
+                                        Ok(Ok(()))
+                                            if crate::audio_toolkit::verify_wav_file(
+                                                &wav_path_for_verify,
+                                                sample_count,
+                                            )
+                                            .is_ok()
+                                    );
+                                    if wav_saved {
+                                        if let Err(save_err) = hm_bg.save_entry(
+                                            file_name,
+                                            String::new(),
+                                            post_process,
+                                            None,
+                                            None,
+                                            None,
+                                        ) {
+                                            error!(
+                                                "Failed to save failed history entry: {}",
+                                                save_err
+                                            );
+                                        }
+                                    }
+                                });
                             }
                             set_tray_state(&ah, TrayIconState::Idle);
                             emit_transcription_complete(

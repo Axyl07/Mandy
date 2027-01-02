@@ -122,7 +122,7 @@ impl LoadSpec {
     }
 
     fn cpu_only(&self) -> bool {
-        self.backend == Backend::Cpu
+        self.backend == Backend::Cpu || crate::tinyasr_models::is_tinyasr_path(&self.path)
     }
 
     fn cpu(&self) -> Self {

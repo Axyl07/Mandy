@@ -969,6 +969,11 @@ impl TranscriptionManager {
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).
     pub fn emit_stream_working(&self, kind: StreamWorkKind) {
+        #[cfg(target_os = "windows")]
+        if crate::native_overlay_win::is_enabled() {
+            crate::native_overlay_win::set_stream_phase(StreamPhase::Working, Some(kind));
+            return;
+        }
         let _ = StreamPhaseEvent {
             phase: StreamPhase::Working,
             kind: Some(kind),
@@ -1462,6 +1467,11 @@ fn agreed_language(transcripts: &[Transcript]) -> Option<String> {
 }
 
 fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::set_stream_text(committed.to_string(), tentative.to_string());
+        return;
+    }
     let _ = StreamTextEvent {
         committed: committed.to_string(),
         tentative: tentative.to_string(),

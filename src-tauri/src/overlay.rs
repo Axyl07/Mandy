@@ -407,9 +407,56 @@ fn place_windows_overlay(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn get_monitor_with_cursor_for_native(app_handle: &AppHandle) -> Option<tauri::Monitor> {
+    get_monitor_with_cursor(app_handle)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_text_scale_factor_pub() -> f64 {
+    windows_text_scale_factor()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_overlay_bounds_pub(
+    monitor_position: PhysicalPosition<i32>,
+    monitor_size: PhysicalSize<u32>,
+    scale: f64,
+    text_scale: f64,
+    logical_width: f64,
+    logical_height: f64,
+    overlay_position: OverlayPosition,
+) -> (i32, i32, i32, i32) {
+    windows_overlay_bounds(
+        monitor_position,
+        monitor_size,
+        scale,
+        text_scale,
+        logical_width,
+        logical_height,
+        overlay_position,
+    )
+}
+
 /// Creates the recording overlay window and keeps it hidden by default
 #[cfg(not(target_os = "macos"))]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::init(app_handle);
+        return;
+    }
+
+    // Do not spawn a hidden WebView overlay process when the user disabled overlays
+    // (the default on Linux). It will be created lazily if enabled later.
+    if settings::get_settings(app_handle).overlay_style == OverlayStyle::None {
+        debug!("Skipping recording overlay WebView creation (overlay_style = none)");
+        return;
+    }
+
+    if app_handle.get_webview_window("recording_overlay").is_some() {
+        return;
+    }
     // On Linux (Wayland), monitor detection often fails, but we don't need exact coordinates
     // for Layer Shell as we use anchors. On other platforms, we require a monitor.
     #[cfg(not(target_os = "linux"))]
@@ -488,6 +535,12 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// Creates the recording overlay panel and keeps it hidden by default (macOS)
 #[cfg(target_os = "macos")]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
+    if settings::get_settings(app_handle).overlay_style == OverlayStyle::None {
+        return;
+    }
+    if app_handle.get_webview_window("recording_overlay").is_some() {
+        return;
+    }
     if let Some((x, y)) = calculate_overlay_position(app_handle, OVERLAY_WIDTH, OVERLAY_HEIGHT) {
         // PanelBuilder creates a Tauri window then converts it to NSPanel.
         // The window remains registered, so get_webview_window() still works.
@@ -534,6 +587,13 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+        crate::native_overlay_win::show(app_handle, state);
+        return;
+    }
+
     // The rest queries monitors and the cursor and mutates window geometry. On
     // Linux the monitor/cursor lookups hit GDK/Xlib on the process's shared X11
     // connection, which is only safe from the GTK main thread — running them on
@@ -550,6 +610,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
 fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
+    if app_handle.get_webview_window("recording_overlay").is_none() {
+        create_recording_overlay(app_handle);
+    }
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Invalidate any delayed hide still in flight from a previous session
         // (see `hide_recording_overlay`).
@@ -641,6 +704,12 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
         return;
     }
 
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::set_recording_ready();
+        return;
+    }
+
     // Showing the overlay is also queued onto the main thread. Queue readiness
     // there as well so a very fast always-on stream cannot overtake show-overlay
     // and then get reset back to the arming state by the frontend.
@@ -681,6 +750,23 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
 
     let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
+
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::set_notice(app_handle, notice.clone());
+        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+        crate::native_overlay_win::show(app_handle, state);
+        let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+        OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
+        let handle = app_handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(NOTICE_HOLD);
+            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+                hide_recording_overlay(&handle);
+            }
+        });
+        return;
+    }
     let handle = app_handle.clone();
     let notice = notice.clone();
     // On the main thread for the same reason as show_overlay_state.
@@ -713,6 +799,12 @@ pub fn is_session_showing() -> bool {
 
 /// Updates the overlay window position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::update_position(app_handle);
+        return;
+    }
+
     // Positioning queries monitors/cursor (GDK/Xlib on Linux) and moves the
     // window, so it must run on the main thread — see show_overlay_state.
     let handle = app_handle.clone();
@@ -781,6 +873,13 @@ static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
+
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::hide();
+        return;
+    }
+
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -821,6 +920,32 @@ pub fn update_overlay_enabled_cache(enabled: bool) {
     OVERLAY_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+/// Synchronize the overlay enabled cache and lazy WebView lifecycle when the
+/// user changes `overlay_style` in Settings.
+pub fn sync_overlay_style(app_handle: &AppHandle, style: OverlayStyle) {
+    let enabled = style != OverlayStyle::None;
+    update_overlay_enabled_cache(enabled);
+
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        if !enabled {
+            crate::native_overlay_win::hide();
+        }
+        return;
+    }
+
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if enabled {
+            if handle.get_webview_window("recording_overlay").is_none() {
+                create_recording_overlay(&handle);
+            }
+        } else if let Some(win) = handle.get_webview_window("recording_overlay") {
+            let _ = win.destroy();
+        }
+    });
+}
+
 pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
     // Skip emission when the overlay is disabled. The recording_overlay
     // window is created at boot regardless of overlay_style, so without this
@@ -831,6 +956,12 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
     // For users with `overlay_style: none` (the Linux default) this skip
     // eliminates the upstream driver of that accumulation.
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if crate::native_overlay_win::is_enabled() {
+        crate::native_overlay_win::set_levels(levels);
         return;
     }
 

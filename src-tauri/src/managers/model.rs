@@ -2055,16 +2055,28 @@ impl ModelManager {
         let pack_dst_bg = pack_dst.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             if !vad_dst_bg.is_file() {
-                let gz = vad_gz_path.ok_or_else(|| {
+                let gz = vad_gz_path.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("TinyASR Silero VAD archive missing after download")
                 })?;
-                crate::tinyasr_models::ensure_decompressed(&gz, &vad_dst_bg)?;
+                crate::tinyasr_models::ensure_decompressed(gz, &vad_dst_bg)?;
             }
             if !pack_dst_bg.is_file() {
-                let gz = pack_gz_path.ok_or_else(|| {
+                let gz = pack_gz_path.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("TinyASR pack archive missing after download")
                 })?;
-                crate::tinyasr_models::ensure_decompressed(&gz, &pack_dst_bg)?;
+                crate::tinyasr_models::ensure_decompressed(gz, &pack_dst_bg)?;
+            }
+            // Reclaim disk space: once the uncompressed `.tzf` / `.onnx` files
+            // are verified on disk, the temporary compressed `.gz` blobs in the
+            // HF cache are redundant (~34 MB per TinyASR pack).
+            for gz in [vad_gz_path, pack_gz_path].into_iter().flatten() {
+                let resolved = fs::canonicalize(&gz).ok();
+                let _ = fs::remove_file(&gz);
+                if let Some(blob) = resolved {
+                    if blob != gz {
+                        let _ = fs::remove_file(&blob);
+                    }
+                }
             }
             Ok(())
         })

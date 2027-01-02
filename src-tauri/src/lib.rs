@@ -18,6 +18,8 @@ mod languages;
 mod llm_client;
 mod managers;
 mod memory;
+#[cfg(target_os = "windows")]
+mod native_overlay_win;
 mod notices;
 mod overlay;
 mod paste_tx;
@@ -113,31 +115,130 @@ fn build_console_filter() -> env_filter::Filter {
     builder.build()
 }
 
-fn show_main_window(app: &AppHandle) {
-    if let Some(main_window) = app.get_webview_window("main") {
-        if let Err(e) = main_window.unminimize() {
-            log::error!("Failed to unminimize webview window: {}", e);
-        }
-        if let Err(e) = main_window.show() {
-            log::error!("Failed to show webview window: {}", e);
-        }
-        if let Err(e) = main_window.set_focus() {
-            log::error!("Failed to focus webview window: {}", e);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
-                log::error!("Failed to set activation policy to Regular: {}", e);
-            }
-        }
+static COMPUTE_DEVICES_PREWARMED: AtomicBool = AtomicBool::new(false);
+
+/// Pre-warm GPU/accelerator enumeration once on a background thread.
+///
+/// Skipped at startup when a pure-Rust TinyASR model is active (which never
+/// uses `transcribe-cpp` or GPU drivers), and triggered lazily the first time
+/// Settings opens so Advanced settings never freezes on first visit.
+fn prewarm_compute_devices_once(app: &AppHandle) {
+    if COMPUTE_DEVICES_PREWARMED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let devices_app_handle = app.clone();
+    std::thread::spawn(move || {
+        if let Some(tm) = devices_app_handle.try_state::<Arc<TranscriptionManager>>() {
+            crate::managers::transcription::report_compute_devices(&tm);
+            let _ = crate::managers::transcription::get_available_accelerators(&tm);
+        }
+    });
+}
 
-    let webview_labels = app.webview_windows().keys().cloned().collect::<Vec<_>>();
-    log::error!(
-        "Main window not found. Webview labels: {:?}",
-        webview_labels
-    );
+/// Build the `"main"` Settings window on demand.
+///
+/// Creating `"main"` lazily and destroying it on close frees the entire
+/// Chromium/WebKit renderer (~60 MB Private RAM / ~130 MB Working Set) while
+/// Mandy runs quietly in the tray, without touching the upstream React UI or
+/// Tauri IPC surface.
+fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Ok(existing);
+    }
+
+    let mut win_builder =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
+            .title("Mandy")
+            .inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
+            .min_inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
+            .resizable(true)
+            .maximizable(true)
+            .visible(false);
+
+    if let Some(data_dir) = portable::data_dir() {
+        win_builder = win_builder.data_directory(data_dir.join("webview"));
+    }
+
+    let main_window = win_builder.build()?;
+
+    // macOS draws the title bar inside the inner size; grow the window to fit it.
+    #[cfg(target_os = "macos")]
+    {
+        let bar = utils::measure_title_bar(&main_window);
+        if bar > 0.0 {
+            let (width, height) = utils::MAIN_WINDOW_SIZE;
+            let size = tauri::LogicalSize::new(width, height + bar);
+            let _ = main_window.set_min_size(Some(size));
+            let _ = main_window.set_size(size);
+            let _ = main_window.center();
+        }
+    }
+
+    // Disable WebView2 browser accelerators (F5, F6, Ctrl+F, F12, ...).
+    // A settings window has no use for them, and pressing F6 while
+    // recording a shortcut was reported to turn the whole window white
+    // (cjpais/Handy#1940), likely by triggering WebView2 focus cycling.
+    // DevTools stays enabled; only the F12 accelerator is lost.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = main_window.with_webview(|webview| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+            use windows::core::Interface;
+
+            let result = webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| core.Settings())
+                .and_then(|settings| settings.cast::<ICoreWebView2Settings3>())
+                .and_then(|settings| settings.SetAreBrowserAcceleratorKeysEnabled(false));
+
+            if let Err(error) = result {
+                log::warn!("Failed to disable WebView2 browser accelerators: {error}");
+            }
+        });
+    }
+
+    // Apply the persisted appearance theme to the native title bar before
+    // the window is shown, so it matches the in-app palette without a flash
+    // of the wrong theme.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let settings = get_settings(app);
+        shortcut::apply_window_theme(app, settings.theme);
+    }
+
+    prewarm_compute_devices_once(app);
+
+    Ok(main_window)
+}
+
+fn show_main_window(app: &AppHandle) {
+    let main_window = match app.get_webview_window("main") {
+        Some(window) => window,
+        None => match create_main_window(app) {
+            Ok(window) => window,
+            Err(e) => {
+                log::error!("Failed to create main window on demand: {}", e);
+                return;
+            }
+        },
+    };
+
+    if let Err(e) = main_window.unminimize() {
+        log::error!("Failed to unminimize webview window: {}", e);
+    }
+    if let Err(e) = main_window.show() {
+        log::error!("Failed to show webview window: {}", e);
+    }
+    if let Err(e) = main_window.set_focus() {
+        log::error!("Failed to focus webview window: {}", e);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+            log::error!("Failed to set activation policy to Regular: {}", e);
+        }
+    }
 }
 
 /// Choose the macOS activation policy the process *launches* with.
@@ -308,8 +409,17 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             "check_updates" => {
                 let settings = settings::get_settings(app);
                 if settings::update_checks_effectively_enabled(&settings) {
+                    let freshly_created = app.get_webview_window("main").is_none();
                     show_main_window(app);
-                    let _ = app.emit("check-for-updates", ());
+                    if freshly_created {
+                        let app_clone = app.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            let _ = app_clone.emit_to("main", "check-for-updates", ());
+                        });
+                    } else {
+                        let _ = app.emit_to("main", "check-for-updates", ());
+                    }
                 }
             }
             "copy_last_transcript" => {
@@ -395,7 +505,21 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Refresh tray menu when model state changes
     let app_handle_for_listener = app_handle.clone();
-    app_handle.listen("model-state-changed", move |_| {
+    app_handle.listen("model-state-changed", move |event| {
+        #[cfg(target_os = "windows")]
+        if crate::native_overlay_win::is_enabled() {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                match payload.get("event_type").and_then(|v| v.as_str()) {
+                    Some("loading_started") => crate::native_overlay_win::set_model_loading(true),
+                    Some("loading_completed" | "loading_failed") => {
+                        crate::native_overlay_win::set_model_loading(false)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = event;
         tray::update_tray_menu(&app_handle_for_listener);
     });
     // A download or delete can change what the language submenu offers (the
@@ -1057,74 +1181,7 @@ pub fn run(cli_args: CliArgs) {
                 return Ok(());
             }
 
-            // Create main window programmatically so we can set data_directory
-            // for portable mode (redirects WebView2 cache to portable Data dir)
-            let mut win_builder =
-                tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
-                    .title("Mandy")
-                    .inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
-                    .min_inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
-                    .resizable(true)
-                    .maximizable(true)
-                    .visible(false);
-
-            if let Some(data_dir) = portable::data_dir() {
-                win_builder = win_builder.data_directory(data_dir.join("webview"));
-            }
-
-            // Only used on macOS (to size it) and Windows (to disable WebView2
-            // browser accelerators).
-            #[cfg_attr(
-                not(any(target_os = "macos", target_os = "windows")),
-                allow(unused_variables)
-            )]
-            let main_window = win_builder.build()?;
-
-            // macOS draws the title bar inside the inner size; grow the window to fit it.
-            #[cfg(target_os = "macos")]
-            {
-                let bar = utils::measure_title_bar(&main_window);
-                if bar > 0.0 {
-                    let (width, height) = utils::MAIN_WINDOW_SIZE;
-                    let size = tauri::LogicalSize::new(width, height + bar);
-                    let _ = main_window.set_min_size(Some(size));
-                    let _ = main_window.set_size(size);
-                    let _ = main_window.center();
-                }
-            }
-
-            // Disable WebView2 browser accelerators (F5, F6, Ctrl+F, F12, ...).
-            // A settings window has no use for them, and pressing F6 while
-            // recording a shortcut was reported to turn the whole window white
-            // (cjpais/Handy#1940), likely by triggering WebView2 focus cycling.
-            // DevTools stays enabled; only the F12 accelerator is lost.
-            #[cfg(target_os = "windows")]
-            {
-                let _ = main_window.with_webview(|webview| unsafe {
-                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-                    use windows::core::Interface;
-
-                    let result = webview
-                        .controller()
-                        .CoreWebView2()
-                        .and_then(|core| core.Settings())
-                        .and_then(|settings| settings.cast::<ICoreWebView2Settings3>())
-                        .and_then(|settings| settings.SetAreBrowserAcceleratorKeysEnabled(false));
-
-                    if let Err(error) = result {
-                        log::warn!("Failed to disable WebView2 browser accelerators: {error}");
-                    }
-                });
-            }
-
             let mut settings = get_settings(app.handle());
-
-            // Apply the persisted appearance theme to the native title bar before
-            // the window is shown, so it matches the in-app palette without a flash
-            // of the wrong theme. See `apply_window_theme` for what this does per
-            // platform.
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            shortcut::apply_window_theme(app.handle(), settings.theme);
 
             // CLI --debug flag overrides debug_mode and log level (runtime-only, not persisted)
             if cli_args.debug {
@@ -1161,26 +1218,27 @@ pub fn run(cli_args: CliArgs) {
                 settings.overlay_style != settings::OverlayStyle::None,
             );
 
-            // Pre-warm GPU/accelerator enumeration on a background thread. The first
-            // device listing opens the GPU, which on macOS loads ggml's Metal library
-            // and compiles it when the system shader cache does not have it yet, so it
-            // stays off the startup path. get_available_accelerators then enumerates
-            // ORT execution providers and transcribe-cpp compute devices; without this
-            // the cost is paid synchronously when the user first opens Advanced
-            // settings, freezing the UI. The device list is kept by the
-            // transcription engine and refreshed by every worker it starts that may
-            // use the GPU (CPU-only workers can't see it).
-            let devices_app_handle = app_handle.clone();
-            std::thread::spawn(move || {
-                let tm = devices_app_handle.state::<Arc<TranscriptionManager>>();
-                crate::managers::transcription::report_compute_devices(&tm);
-                let _ = crate::managers::transcription::get_available_accelerators(&tm);
-            });
-
-            // Permission onboarding always opens the window.
+            // Permission onboarding always opens the window. When starting
+            // hidden into the tray, skip spawning the `"main"` WebView entirely
+            // and initialize Enigo + global shortcuts directly in Rust (both
+            // are idempotent if Settings opens later).
             let should_force_show = should_force_show_permissions_window(&app_handle);
-            if should_force_show || !tray::starts_hidden(&settings, &cli_args) {
+            let should_show_main = should_force_show || !tray::starts_hidden(&settings, &cli_args);
+            if should_show_main {
                 show_main_window(&app_handle);
+            } else {
+                if let Err(e) = commands::initialize_enigo(app_handle.clone()) {
+                    log::warn!("Headless startup Enigo init failed: {e}");
+                }
+                if let Err(e) = commands::initialize_shortcuts(app_handle.clone()) {
+                    log::warn!("Headless startup shortcut init failed: {e}");
+                }
+                // Non-TinyASR models benefit from pre-warming GPU device discovery
+                // off the hot path; pure-Rust TinyASR never uses transcribe-cpp.
+                if !crate::tinyasr_models::is_tinyasr_id(&settings.selected_model) {
+                    prewarm_compute_devices_once(&app_handle);
+                }
+                memory::trim_freed_memory();
             }
 
             // Handy wasn't running, so no single-instance callback handles this flag; do it here (#2554).
@@ -1199,18 +1257,24 @@ pub fn run(cli_args: CliArgs) {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() != "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
+
                 let tray_enabled = tray::tray_enabled_for(window.app_handle());
 
                 // Windows/Linux without a tray: nowhere to live, so closing quits.
                 #[cfg(not(target_os = "macos"))]
-                if !tray_enabled && window.label() == "main" {
+                if !tray_enabled {
                     window.app_handle().exit(0);
                     return;
                 }
 
-                api.prevent_close();
-                let _res = window.hide();
-
+                // Destroy the `"main"` WebView instead of hiding it so its
+                // browser/renderer process exits completely while Mandy runs in
+                // the tray. `RunEvent::ExitRequested` keeps the app alive.
                 // macOS: menu bar only (tray on) or stay in the Dock (tray off).
                 #[cfg(target_os = "macos")]
                 if tray_enabled {
@@ -1221,6 +1285,12 @@ pub fn run(cli_args: CliArgs) {
                         log::error!("Failed to set activation policy: {}", e);
                     }
                 }
+
+                // Reclaim host working-set pages once WebView teardown settles.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    memory::trim_freed_memory();
+                });
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);
@@ -1237,13 +1307,27 @@ pub fn run(cli_args: CliArgs) {
     #[cfg(target_os = "macos")]
     apply_startup_activation_policy(&mut app, headless_mode);
 
-    app.run(|app, event| match &event {
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            // Explicit `app.exit(0)` (tray Quit or closing with tray disabled)
+            // passes `code: Some(_)`. Destroying the last on-demand WebView
+            // passes `code: None` — keep the tray daemon alive.
+            if code.is_none() {
+                #[cfg(target_os = "macos")]
+                let keep_alive = true;
+                #[cfg(not(target_os = "macos"))]
+                let keep_alive = tray::tray_enabled_for(app);
+                if keep_alive {
+                    api.prevent_exit();
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
             // Fired when the already-running bundle is launched again from
             // Spotlight/Finder or the Dock icon is clicked. If the settings
-            // window is hidden, the user is likely looking for a tray icon
-            // that vanished (#1948): recreate it. When the window is
+            // window is hidden or destroyed, the user is likely looking for a
+            // tray icon that vanished (#1948): recreate it. When the window is
             // already visible this is just a focus request and the tray is
             // left alone.
             let window_visible = app

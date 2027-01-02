@@ -5,8 +5,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::RwLock;
 use tauri::AppHandle;
 use tauri_plugin_store::StoreExt;
+
+/// In-memory cache for `AppSettings`.
+///
+/// `get_settings` is called dozens of times per dictation (hotkeys, overlay,
+/// tray, audio feedback, streaming plan, post-process, paste). Without a cache,
+/// every call clones the entire JSON store value, runs serde deserialization,
+/// allocates a fresh `get_default_settings()` map, and re-checks migrations.
+/// All persisted writes go through `write_settings`, which updates this cache
+/// atomically alongside `settings_store.json` (100% identical on-disk schema).
+static SETTINGS_CACHE: once_cell::sync::Lazy<RwLock<Option<AppSettings>>> =
+    once_cell::sync::Lazy::new(|| RwLock::new(None));
 
 pub const APPLE_INTELLIGENCE_PROVIDER_ID: &str = "apple_intelligence";
 pub const APPLE_INTELLIGENCE_DEFAULT_MODEL_ID: &str = "Apple Intelligence";
@@ -1534,6 +1546,12 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
 }
 
 pub fn get_settings(app: &AppHandle) -> AppSettings {
+    if let Ok(guard) = SETTINGS_CACHE.read() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+
     let store = app
         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
         .expect("Failed to initialize store");
@@ -1576,6 +1594,10 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
 
     if ensure_post_process_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
+    }
+
+    if let Ok(mut guard) = SETTINGS_CACHE.write() {
+        *guard = Some(settings.clone());
     }
 
     settings
@@ -1932,6 +1954,9 @@ pub fn write_settings(app: &AppHandle, settings: AppSettings) {
         .expect("Failed to initialize store");
 
     store.set("settings", serde_json::to_value(&settings).unwrap());
+    if let Ok(mut guard) = SETTINGS_CACHE.write() {
+        *guard = Some(settings);
+    }
 }
 
 pub fn get_bindings(app: &AppHandle) -> HashMap<String, ShortcutBinding> {

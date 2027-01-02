@@ -53,5 +53,22 @@ pub fn trim_freed_memory() {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(target_os = "windows")]
+pub fn trim_freed_memory() {
+    // Ask the Windows Memory Manager to trim unused pages from the current
+    // process's working set (official Win32 equivalent of glibc `malloc_trim`).
+    // Passing `(usize::MAX, usize::MAX)` (`-1, -1`) empties unneeded pages
+    // without capping future allocations.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSizeEx};
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            windows::Win32::System::Threading::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "windows")))]
 pub fn trim_freed_memory() {}

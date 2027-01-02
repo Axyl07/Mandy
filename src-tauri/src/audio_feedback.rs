@@ -4,11 +4,39 @@ use crate::settings::{self, AppSettings};
 use log::{debug, error, warn};
 use rodio::cpal::traits::HostTrait;
 use rodio::DeviceSinkBuilder;
-use std::fs::File;
-use std::io::BufReader;
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 use tauri::{AppHandle, Manager};
+
+/// In-memory cache of feedback chime files keyed by `(path, mtime)` so
+/// start/stop sounds never hit disk on every dictation.
+static SOUND_FILE_CACHE: once_cell::sync::Lazy<
+    Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<[u8]>)>>,
+> = once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn load_sound_bytes(path: &Path) -> std::io::Result<Arc<[u8]>> {
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    if let Ok(guard) = SOUND_FILE_CACHE.lock() {
+        if let Some((cached_mtime, bytes)) = guard.get(path) {
+            if *cached_mtime == mtime {
+                return Ok(Arc::clone(bytes));
+            }
+        }
+    }
+    let bytes: Arc<[u8]> = std::fs::read(path)?.into();
+    if let Ok(mut guard) = SOUND_FILE_CACHE.lock() {
+        // Keep cache bounded (there are only a handful of themes + custom wavs).
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (mtime, Arc::clone(&bytes)));
+    }
+    Ok(bytes)
+}
 
 pub enum SoundType {
     Start,
@@ -130,10 +158,8 @@ fn play_audio_file(
         .open_stream()?;
     let mixer = device_sink.mixer();
 
-    let file = File::open(path)?;
-    let buf_reader = BufReader::new(file);
-
-    let player = rodio::play(mixer, buf_reader)?;
+    let bytes = load_sound_bytes(path)?;
+    let player = rodio::play(mixer, Cursor::new(bytes))?;
     player.set_volume(volume);
     player.sleep_until_end();
 

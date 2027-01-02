@@ -64,25 +64,42 @@ pub fn run() -> i32 {
         return 2;
     }
 
-    transcribe_cpp::init_logging();
     // Registering a GPU backend runs its driver code, so this is where a
     // broken driver crashes or hangs, before the hello is answered.
+    // For CPU-only workers (including pure-Rust TinyASR packs), defer
+    // `transcribe_cpp` backend initialization lazily until either device
+    // listing or a transcribe.cpp model load actually needs it. That skips
+    // loading ggml/Vulkan DLLs entirely for TinyASR (~20-30 MB less WS and
+    // ~2x faster cold worker startup).
     let cpu_only = std::env::args_os().any(|arg| arg == CPU_ONLY_FLAG);
-    inject_fault("init", !cpu_only);
-    let init = if cpu_only {
-        transcribe_cpp::init_backends_with(None::<&Path>, BackendMask::CPU)
-    } else {
-        transcribe_cpp::init_backends_default()
-    };
-    // Init only fails when no compute device registered at all, which no
-    // other worker could fix either: the hello reports it.
-    let init_error = init
-        .err()
-        .map(|e| format!("Failed to initialize transcribe.cpp backends: {e}"));
-    debug!(
-        "transcribe.cpp allowed backends: {:#x}",
-        transcribe_cpp::allowed_backends().bits()
-    );
+    let mut backends_initialized = false;
+    let mut init_error: Option<String> = None;
+
+    let mut ensure_transcribe_cpp_init =
+        |backends_initialized: &mut bool, init_error: &mut Option<String>| {
+            if *backends_initialized {
+                return;
+            }
+            *backends_initialized = true;
+            transcribe_cpp::init_logging();
+            inject_fault("init", !cpu_only);
+            let init = if cpu_only {
+                transcribe_cpp::init_backends_with(None::<&Path>, BackendMask::CPU)
+            } else {
+                transcribe_cpp::init_backends_default()
+            };
+            *init_error = init
+                .err()
+                .map(|e| format!("Failed to initialize transcribe.cpp backends: {e}"));
+            debug!(
+                "transcribe.cpp allowed backends: {:#x}",
+                transcribe_cpp::allowed_backends().bits()
+            );
+        };
+
+    if !cpu_only {
+        ensure_transcribe_cpp_init(&mut backends_initialized, &mut init_error);
+    }
 
     let mut output = protocol_out;
     let mut session: Option<(LoadedEngine, LoadedInfo)> = None;
@@ -90,18 +107,23 @@ pub fn run() -> i32 {
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
         let response = match request {
-            Request::Hello { list_devices } => match &init_error {
-                Some(message) => Response::Error(message.clone()),
-                None => Response::Hello {
-                    devices: list_devices.then(|| {
-                        inject_fault("list", !cpu_only);
-                        transcribe_cpp::devices()
-                            .iter()
-                            .map(DeviceInfo::from_device)
-                            .collect()
-                    }),
-                },
-            },
+            Request::Hello { list_devices } => {
+                if list_devices {
+                    ensure_transcribe_cpp_init(&mut backends_initialized, &mut init_error);
+                }
+                match &init_error {
+                    Some(message) => Response::Error(message.clone()),
+                    None => Response::Hello {
+                        devices: list_devices.then(|| {
+                            inject_fault("list", !cpu_only);
+                            transcribe_cpp::devices()
+                                .iter()
+                                .map(DeviceInfo::from_device)
+                                .collect()
+                        }),
+                    },
+                }
+            }
             Request::Load {
                 path,
                 backend,
@@ -110,11 +132,18 @@ pub fn run() -> i32 {
                 // Free any previous model first to avoid holding two at once.
                 session = None;
                 let loaded = if crate::tinyasr_models::is_tinyasr_path(&path) {
-                    TinyAsrEngine::load(&path)
-                        .map(|(engine, info)| (LoadedEngine::TinyAsr(engine), info))
+                    TinyAsrEngine::load(&path).map(|(engine, info)| {
+                        crate::memory::trim_freed_memory();
+                        (LoadedEngine::TinyAsr(engine), info)
+                    })
                 } else {
-                    load(&path, backend, device)
-                        .map(|(s, info)| (LoadedEngine::TranscribeCpp(s), info))
+                    ensure_transcribe_cpp_init(&mut backends_initialized, &mut init_error);
+                    if let Some(message) = &init_error {
+                        Err(message.clone())
+                    } else {
+                        load(&path, backend, device)
+                            .map(|(s, info)| (LoadedEngine::TranscribeCpp(s), info))
+                    }
                 };
                 match loaded {
                     Ok(loaded) => {
