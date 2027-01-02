@@ -1336,20 +1336,18 @@ impl ModelManager {
         for model in models.values_mut() {
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
                 if let Some(tiny_spec) = crate::tinyasr_models::spec_by_id(&model.id) {
-                    let pack_ready = crate::tinyasr_models::decompressed_pack_path(
-                        &self.models_dir,
-                        tiny_spec,
-                    )
-                    .is_file()
-                        || hf_cached_path(repo_id, revision, &model.filename).is_some();
-                    let vad_ready =
-                        crate::tinyasr_models::vad_onnx_path(&self.models_dir).is_file()
-                            || hf_cached_path(
-                                repo_id,
-                                revision,
-                                crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
-                            )
-                            .is_some();
+                    let pack_ready =
+                        crate::tinyasr_models::decompressed_pack_path(&self.models_dir, tiny_spec)
+                            .is_file()
+                            || hf_cached_path(repo_id, revision, &model.filename).is_some();
+                    let vad_ready = crate::tinyasr_models::vad_onnx_path(&self.models_dir)
+                        .is_file()
+                        || hf_cached_path(
+                            repo_id,
+                            revision,
+                            crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+                        )
+                        .is_some();
                     model.is_downloaded = pack_ready && vad_ready;
                     model.is_downloading = false;
                     model.partial_size = 0;
@@ -2063,8 +2061,9 @@ impl ModelManager {
                 crate::tinyasr_models::ensure_decompressed(&gz, &vad_dst_bg)?;
             }
             if !pack_dst_bg.is_file() {
-                let gz = pack_gz_path
-                    .ok_or_else(|| anyhow::anyhow!("TinyASR pack archive missing after download"))?;
+                let gz = pack_gz_path.ok_or_else(|| {
+                    anyhow::anyhow!("TinyASR pack archive missing after download")
+                })?;
                 crate::tinyasr_models::ensure_decompressed(&gz, &pack_dst_bg)?;
             }
             Ok(())

@@ -116,8 +116,7 @@ impl TinyAsrEngine {
     /// Begin a live streaming session with incremental partial + committed updates.
     pub fn stream(&self, options: &RunOptions) -> Result<TinyAsrStream<'_>, String> {
         let lang = resolve_tinyasr_lang(&self.models, options.language.as_deref())?;
-        let mut session =
-            tinyasr::Session::new(&self.models, &lang, tinyasr::Options::default())?;
+        let mut session = tinyasr::Session::new(&self.models, &lang, tinyasr::Options::default())?;
 
         if !options.vocabulary.is_empty() {
             let phrases: Vec<&str> = options
