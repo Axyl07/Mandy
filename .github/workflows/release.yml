@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: "macos-26"
+      macos_x64_runner:
+        description: "Runner for Intel macOS cross-compile (macos-26 or macos-15)"
+        required: false
+        type: string
+        default: "macos-26"
 
 jobs:
   create-release:
@@ -56,10 +61,11 @@ jobs:
         with:
           script: |
             const macArmRunner = '${{ inputs.macos_arm64_runner }}'.trim() || 'macos-26';
+            const macX64Runner = '${{ inputs.macos_x64_runner }}'.trim() || 'macos-26';
             const onlyTarget = '${{ inputs.only_target }}'.trim();
             const all = [
               { platform: macArmRunner, args: '--target aarch64-apple-darwin', target: 'aarch64-apple-darwin' },
-              { platform: 'macos-latest', args: '--target x86_64-apple-darwin', target: 'x86_64-apple-darwin' },
+              { platform: macX64Runner, args: '--target x86_64-apple-darwin', target: 'x86_64-apple-darwin' },
               { platform: 'ubuntu-22.04', args: '--bundles deb', target: 'x86_64-unknown-linux-gnu' },
               { platform: 'ubuntu-24.04', args: '--bundles appimage,rpm', target: 'x86_64-unknown-linux-gnu' },
               { platform: 'ubuntu-24.04-arm', args: '--bundles appimage,deb,rpm', target: 'aarch64-unknown-linux-gnu' },
