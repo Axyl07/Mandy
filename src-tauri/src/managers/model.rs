@@ -1062,6 +1062,7 @@ impl ModelManager {
         // only insert ids not already present) instead of showing as a bare cache
         // find. Additive — see `seed_catalog_models`.
         Self::seed_catalog_models(&mut available_models);
+        Self::seed_tinyasr_models(&mut available_models);
 
         // Auto-discover custom transcribe-cpp models (.bin / .gguf) in the models directory
         if let Err(e) = Self::discover_custom_transcribe_models(&models_dir, &mut available_models)
@@ -1131,6 +1132,19 @@ impl ModelManager {
             }
         }
         info!("Seeded {} catalog model(s) into the registry", added);
+    }
+
+    /// Seed Telegram's official TinyASR language packs into the registry.
+    fn seed_tinyasr_models(available_models: &mut HashMap<String, ModelInfo>) {
+        use std::collections::hash_map::Entry;
+        let mut added = 0usize;
+        for info in crate::tinyasr_models::tinyasr_model_infos() {
+            if let Entry::Vacant(slot) = available_models.entry(info.id.clone()) {
+                slot.insert(info);
+                added += 1;
+            }
+        }
+        info!("Seeded {} TinyASR pack(s) into the registry", added);
     }
 
     /// Claim the single rescan slot. Returns a guard that releases it on drop,
@@ -1321,6 +1335,26 @@ impl ModelManager {
 
         for model in models.values_mut() {
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
+                if let Some(tiny_spec) = crate::tinyasr_models::spec_by_id(&model.id) {
+                    let pack_ready = crate::tinyasr_models::decompressed_pack_path(
+                        &self.models_dir,
+                        tiny_spec,
+                    )
+                    .is_file()
+                        || hf_cached_path(repo_id, revision, &model.filename).is_some();
+                    let vad_ready =
+                        crate::tinyasr_models::vad_onnx_path(&self.models_dir).is_file()
+                            || hf_cached_path(
+                                repo_id,
+                                revision,
+                                crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+                            )
+                            .is_some();
+                    model.is_downloaded = pack_ready && vad_ready;
+                    model.is_downloading = false;
+                    model.partial_size = 0;
+                    continue;
+                }
                 // A models-dir copy counts too: mirror-fallback downloads land
                 // there, and it makes manual drop-ins of catalog files work.
                 let local_path = self.models_dir.join(&model.filename);
@@ -1820,6 +1854,11 @@ impl ModelManager {
         repo_id: String,
         revision: String,
     ) -> Result<()> {
+        if let Some(tiny_spec) = crate::tinyasr_models::spec_by_id(&model_info.id) {
+            return self
+                .download_tinyasr_model(model_info, tiny_spec, repo_id, revision)
+                .await;
+        }
         let model_id = model_info.id.clone();
         let filename = model_info.filename.clone();
 
@@ -1912,6 +1951,132 @@ impl ModelManager {
         self.cancel_flags.lock().unwrap().remove(&model_id);
         let _ = self.app_handle.emit("model-download-complete", &model_id);
         info!("HF model {} downloaded", model_id);
+        Ok(())
+    }
+
+    /// Download a Telegram TinyASR pack (`.tzf.gz`) plus the shared Silero VAD
+    /// file (`silero_vad.onnx.gz`) from `TelegramMessenger/TinyASR`, then
+    /// atomically decompress both into `<models_dir>/tinyasr/`.
+    async fn download_tinyasr_model(
+        &self,
+        model_info: &ModelInfo,
+        spec: &'static crate::tinyasr_models::TinyAsrPackSpec,
+        repo_id: String,
+        revision: String,
+    ) -> Result<()> {
+        let model_id = model_info.id.clone();
+        let pack_dst = crate::tinyasr_models::decompressed_pack_path(&self.models_dir, spec);
+        let vad_dst = crate::tinyasr_models::vad_onnx_path(&self.models_dir);
+
+        let pack_gz = hf_cached_path(&repo_id, &revision, spec.hf_filename);
+        let vad_gz = hf_cached_path(
+            &repo_id,
+            &revision,
+            crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+        );
+
+        let pack_already_ready = pack_dst.is_file() || pack_gz.is_some();
+        let vad_already_ready = vad_dst.is_file() || vad_gz.is_some();
+
+        {
+            let mut models = self.available_models.lock().unwrap();
+            if let Some(model) = models.get_mut(&model_id) {
+                model.is_downloading = true;
+            }
+        }
+
+        let cancel_token = CancellationToken::new();
+        {
+            let mut flags = self.cancel_flags.lock().unwrap();
+            flags.insert(model_id.clone(), cancel_token.clone());
+        }
+
+        let mut cleanup = DownloadCleanup {
+            available_models: &self.available_models,
+            cancel_flags: &self.cancel_flags,
+            model_id: model_id.clone(),
+            disarmed: false,
+        };
+
+        let need_vad_dl = !vad_already_ready;
+        let need_pack_dl = !pack_already_ready;
+        let total_bytes = (if need_vad_dl {
+            crate::tinyasr_models::TINYASR_VAD_SIZE_BYTES
+        } else {
+            0
+        }) + (if need_pack_dl { spec.size_bytes } else { 0 });
+
+        let mut offset = 0u64;
+        if need_vad_dl {
+            let vad_transfer = FileTransfer {
+                label: "tinyasr-vad",
+                repo_id: &repo_id,
+                revision: &revision,
+                filename: crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+                mirrors: Vec::new(),
+                progress: ProgressTarget {
+                    model_id: model_id.clone(),
+                    offset: 0,
+                    total: (total_bytes > 0).then_some(total_bytes),
+                },
+            };
+            if !self.fetch_hf_file(&vad_transfer, &cancel_token).await? {
+                return Ok(());
+            }
+            offset = crate::tinyasr_models::TINYASR_VAD_SIZE_BYTES;
+        }
+
+        if need_pack_dl {
+            let pack_transfer = FileTransfer {
+                label: &model_id,
+                repo_id: &repo_id,
+                revision: &revision,
+                filename: spec.hf_filename,
+                mirrors: Vec::new(),
+                progress: ProgressTarget {
+                    model_id: model_id.clone(),
+                    offset,
+                    total: (total_bytes > 0).then_some(total_bytes),
+                },
+            };
+            if !self.fetch_hf_file(&pack_transfer, &cancel_token).await? {
+                return Ok(());
+            }
+        }
+
+        // Decompress both archives atomically on a blocking thread so the UI
+        // stays responsive and worker load is instant (<50 ms).
+        let vad_gz_path = hf_cached_path(
+            &repo_id,
+            &revision,
+            crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+        );
+        let pack_gz_path = hf_cached_path(&repo_id, &revision, spec.hf_filename);
+
+        let vad_dst_bg = vad_dst.clone();
+        let pack_dst_bg = pack_dst.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if !vad_dst_bg.is_file() {
+                let gz = vad_gz_path.ok_or_else(|| {
+                    anyhow::anyhow!("TinyASR Silero VAD archive missing after download")
+                })?;
+                crate::tinyasr_models::ensure_decompressed(&gz, &vad_dst_bg)?;
+            }
+            if !pack_dst_bg.is_file() {
+                let gz = pack_gz_path
+                    .ok_or_else(|| anyhow::anyhow!("TinyASR pack archive missing after download"))?;
+                crate::tinyasr_models::ensure_decompressed(&gz, &pack_dst_bg)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("TinyASR decompression task failed: {e}"))??;
+
+        cleanup.disarmed = true;
+        self.update_download_status()?;
+        self.cancel_flags.lock().unwrap().remove(&model_id);
+        let _ = self.app_handle.emit("model-download-complete", &model_id);
+        info!("TinyASR model {} ready at {:?}", model_id, pack_dst);
         Ok(())
     }
 
@@ -2391,6 +2556,16 @@ impl ModelManager {
             // removed before it stay removed, and the entry keeps reading as
             // downloaded while any copy remains.
             let mut deleted = Self::delete_hf_cache_file(repo_id, revision, &model_info.filename)?;
+            // If this is a TinyASR pack, also remove its decompressed `.tzf`.
+            if let Some(tiny_spec) = crate::tinyasr_models::spec_by_id(model_id) {
+                let decompressed =
+                    crate::tinyasr_models::decompressed_pack_path(&self.models_dir, tiny_spec);
+                if decompressed.exists() {
+                    info!("Deleting decompressed TinyASR pack at: {:?}", decompressed);
+                    fs::remove_file(&decompressed)?;
+                    deleted = true;
+                }
+            }
             // Also remove a models-dir copy (mirror fallback / manual drop-in)
             // and any resumable partial next to it.
             for path in [
@@ -2525,6 +2700,33 @@ impl ModelManager {
         }
 
         if let ModelSource::HuggingFace { repo_id, revision } = &model_info.source {
+            if let Some(tiny_spec) = crate::tinyasr_models::spec_by_id(model_id) {
+                let pack_dst =
+                    crate::tinyasr_models::decompressed_pack_path(&self.models_dir, tiny_spec);
+                let vad_dst = crate::tinyasr_models::vad_onnx_path(&self.models_dir);
+                if !vad_dst.is_file() {
+                    if let Some(vad_gz) = hf_cached_path(
+                        repo_id,
+                        revision,
+                        crate::tinyasr_models::TINYASR_VAD_HF_FILENAME,
+                    ) {
+                        crate::tinyasr_models::ensure_decompressed(&vad_gz, &vad_dst)?;
+                    }
+                }
+                if !pack_dst.is_file() {
+                    if let Some(pack_gz) = hf_cached_path(repo_id, revision, &model_info.filename) {
+                        crate::tinyasr_models::ensure_decompressed(&pack_gz, &pack_dst)?;
+                    }
+                }
+                if pack_dst.is_file() && vad_dst.is_file() {
+                    return Ok(pack_dst);
+                }
+                self.mark_model_unavailable(model_id);
+                return Err(anyhow::anyhow!(
+                    "TinyASR pack or Silero VAD file missing for {}",
+                    model_id
+                ));
+            }
             if let Some(path) = hf_cached_path(repo_id, revision, &model_info.filename) {
                 return Ok(path);
             }

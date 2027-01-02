@@ -13,6 +13,7 @@ import {
   isLegacyModel,
   toTableModel,
 } from "@/components/shared/modelTable/tableModel";
+import { isTinyAsrId } from "@/lib/models/tinyasr";
 import { suggestedLanguages } from "@/lib/utils/languageSuggestions";
 
 /** A model on the page: the table's own shape. */
@@ -92,12 +93,21 @@ export const useModelEntries = () => {
           byFit(a, b),
       );
     const rest = entries.filter((e) => !onDisk(e));
-    const curated = rest.filter((e) => e.kind === "curated").sort(byFit);
+    // Regional TinyASR packs that don't cover any of the user's preferred
+    // languages stay searchable under "untested" so the default view only
+    // highlights matching TinyASR packs without listing 36 unrelated regions.
+    const isRelevantTinyAsr = (e: Entry) =>
+      !isTinyAsrId(e.id) || facts.missing(e.model).length < facts.langs.length;
+    const curated = rest
+      .filter((e) => e.kind === "curated" && isRelevantTinyAsr(e))
+      .sort(byFit);
     return {
       yours,
       fits: curated.filter((e) => !facts.missing(e.model).length),
       partial: curated.filter((e) => facts.missing(e.model).length > 0),
-      untested: rest.filter((e) => e.kind !== "curated").sort(byFit),
+      untested: rest
+        .filter((e) => e.kind !== "curated" || !isRelevantTinyAsr(e))
+        .sort(byFit),
     };
   }, [entries, infos, current, facts]);
 
@@ -120,12 +130,7 @@ const usePageState = create<PageState>(() => ({
 
 /** Where a model is: in use, on disk, on its way, or only in the catalog. */
 export type Place =
-  | "active"
-  | "loading"
-  | "ready"
-  | "downloading"
-  | "checking"
-  | "remote";
+  "active" | "loading" | "ready" | "downloading" | "checking" | "remote";
 
 export const usePlace = (id: string): Place => {
   const switching = usePageState((s) => s.switching === id);

@@ -1,0 +1,4 @@
+Upstream repository: https://github.com/dkaraush/tinyasr
+Pinned commit: 82df8aaa266baacd80f54f80459028dd24e55b31
+License: Apache-2.0 (see LICENSE)
+Vendored pure-Rust source only (excluding ~2 GB of binary model files in upstream git history).

@@ -2,6 +2,7 @@ import type { TFunction } from "i18next";
 import { catalog } from "@handy-computer/models";
 import type { ModelInfo } from "@/bindings";
 import { repoIdOf } from "@/lib/models/retired";
+import { isTinyAsrId, toTinyAsrCatalogModel } from "@/lib/models/tinyasr";
 import {
   getTranslatedModelDescription,
   getTranslatedModelName,
@@ -12,8 +13,9 @@ import type { TableModel } from "./context";
 export const isLegacyModel = (model: ModelInfo): boolean =>
   typeof model.source === "object" && "Url" in model.source;
 
-// Extract a GGUF quantization label from a filename, if present (e.g. "Q8_0").
+// Extract a GGUF/TinyASR quantization label from a filename, if present (e.g. "Q8_0", "INT4").
 const quantOf = (filename: string): string | null => {
+  if (/\.tzf(?:\.gz)?$/i.test(filename)) return "INT4";
   const match = filename.match(
     /[._-](IQ\d+_\w+|Q\d+(?:_\w+)?|F16|BF16|F32)\.gguf$/i,
   );
@@ -26,10 +28,14 @@ const CATALOG_BY_REPO = new Map(
     .map((m) => [m.repository, m] as const),
 );
 
-/** An app model as the table shows it, joined to its catalog entry by repo. */
+/** An app model as the table shows it, joined to its catalog entry by repo (or id for TinyASR). */
 export const toTableModel = (info: ModelInfo, t: TFunction): TableModel => {
   const repo = repoIdOf(info);
-  const model = info.is_custom || !repo ? undefined : CATALOG_BY_REPO.get(repo);
+  const model = isTinyAsrId(info.id)
+    ? toTinyAsrCatalogModel(info)
+    : info.is_custom || !repo
+      ? undefined
+      : CATALOG_BY_REPO.get(repo);
   return {
     id: info.id,
     name: getTranslatedModelName(info, t),

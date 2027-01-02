@@ -25,6 +25,7 @@
 
 mod protocol;
 mod supervisor;
+mod tinyasr_engine;
 mod worker;
 
 pub use protocol::{DeviceInfo, DeviceSelector, LoadedInfo};

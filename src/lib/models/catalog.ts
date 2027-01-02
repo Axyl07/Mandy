@@ -12,6 +12,7 @@ import {
   type MachineTier,
 } from "@handy-computer/models";
 import type { GradeLetter } from "@/components/shared/GradeChip";
+import { isTinyAsrModel, tinyasrErrorFor, tinyasrWaitSeconds } from "./tinyasr";
 
 export type { CatalogModel, MachineTier };
 
@@ -26,8 +27,11 @@ export const CURATED_ASR: CatalogModel[] = catalog.curatedModels.filter(
 export const errorFor = (
   model: CatalogModel,
   language: string,
-): number | undefined =>
-  catalog.data.results[model.id]?.accuracy[languageIdentity(language)]?.error;
+): number | undefined => {
+  if (isTinyAsrModel(model)) return tinyasrErrorFor(model, language);
+  return catalog.data.results[model.id]?.accuracy[languageIdentity(language)]
+    ?.error;
+};
 
 export interface Grade {
   letter: GradeLetter;
@@ -48,6 +52,10 @@ const minus = (label: string) => label.replace("-", "−");
 export const gradeFor = (model: CatalogModel, language: string): Grade => {
   if (!modelMatchesLanguage(model, language))
     return { letter: "none", label: "—", unsupported: true };
+  if (isTinyAsrModel(model)) {
+    const err = tinyasrErrorFor(model, language);
+    return err == null ? { letter: "none", label: "?" } : gradeForError(err);
+  }
   const grade = catalog.languageAccuracyGrade(model, language);
   if (!grade) return { letter: "none", label: "?" };
   return { letter: grade.letter, label: minus(grade.label) };
@@ -60,8 +68,13 @@ export const gradeForError = (error: number): Grade => {
 };
 
 /** Seconds after a 30-second dictation, on this machine's tier. */
-const waitFor = (model: CatalogModel, tier: MachineTier): number | undefined =>
-  catalog.modelWaitSeconds(model, tier);
+export const waitFor = (
+  model: CatalogModel,
+  tier: MachineTier,
+): number | undefined =>
+  isTinyAsrModel(model)
+    ? tinyasrWaitSeconds(tier)
+    : catalog.modelWaitSeconds(model, tier);
 
 /** Several languages: the geometric mean of their errors. */
 export const geoMean = (xs: number[]) =>

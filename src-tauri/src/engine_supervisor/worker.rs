@@ -8,6 +8,7 @@
 use super::protocol::{
     read_message, write_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
 };
+use super::tinyasr_engine::{TinyAsrEngine, TinyAsrStream};
 use super::{CPU_ONLY_FLAG, LOG_LEVEL_ENV};
 use log::{debug, error, warn, LevelFilter, Log, Metadata, Record};
 use std::fs::File;
@@ -22,6 +23,11 @@ use transcribe_cpp::{
 /// Prefix on worker log lines so the parent can tell them apart from raw
 /// native output (e.g. a `GGML_ASSERT` message right before an abort).
 pub(super) const LOG_LINE_PREFIX: &str = "\u{1}";
+
+enum LoadedEngine {
+    TranscribeCpp(Session),
+    TinyAsr(TinyAsrEngine),
+}
 
 /// A request as handed from the stdin reader to the main loop.
 struct Incoming {
@@ -79,7 +85,7 @@ pub fn run() -> i32 {
     );
 
     let mut output = protocol_out;
-    let mut session: Option<(Session, LoadedInfo)> = None;
+    let mut session: Option<(LoadedEngine, LoadedInfo)> = None;
 
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
@@ -103,7 +109,14 @@ pub fn run() -> i32 {
             } => {
                 // Free any previous model first to avoid holding two at once.
                 session = None;
-                match load(&path, backend, device) {
+                let loaded = if crate::tinyasr_models::is_tinyasr_path(&path) {
+                    TinyAsrEngine::load(&path)
+                        .map(|(engine, info)| (LoadedEngine::TinyAsr(engine), info))
+                } else {
+                    load(&path, backend, device)
+                        .map(|(s, info)| (LoadedEngine::TranscribeCpp(s), info))
+                };
+                match loaded {
                     Ok(loaded) => {
                         let info = loaded.1.clone();
                         session = Some(loaded);
@@ -113,7 +126,7 @@ pub fn run() -> i32 {
                 }
             }
             Request::Run { options } => match session.as_mut() {
-                Some((session, info)) => {
+                Some((LoadedEngine::TranscribeCpp(session), info)) => {
                     if inject_fault("run", info.on_gpu) {
                         injected_backend_error()
                     } else {
@@ -123,23 +136,43 @@ pub fn run() -> i32 {
                         }
                     }
                 }
+                Some((LoadedEngine::TinyAsr(engine), _)) => match engine.run(&pcm, &options) {
+                    Ok(transcript) => Response::Transcript(transcript),
+                    Err(e) => Response::Error(e),
+                },
                 None => not_loaded(),
             },
             Request::StreamBegin { run, stream } => match session.as_mut() {
-                Some((session, info)) => match session.stream(&run, &stream) {
+                Some((LoadedEngine::TranscribeCpp(session), info)) => {
+                    match session.stream(&run, &stream) {
+                        Ok(stream) => {
+                            if write_message(&mut output, &Response::Ok, None).is_err() {
+                                return 1;
+                            }
+                            let on_gpu = info.on_gpu;
+                            if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
+                                error!("Protocol write failed during stream: {}", e);
+                                return 1;
+                            }
+                            crate::memory::trim_freed_memory();
+                            continue;
+                        }
+                        Err(e) => run_error(e),
+                    }
+                }
+                Some((LoadedEngine::TinyAsr(engine), _)) => match engine.stream(&run) {
                     Ok(stream) => {
                         if write_message(&mut output, &Response::Ok, None).is_err() {
                             return 1;
                         }
-                        let on_gpu = info.on_gpu;
-                        if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
-                            error!("Protocol write failed during stream: {}", e);
+                        if let Err(e) = serve_tinyasr_stream(stream, &requests, &mut output) {
+                            error!("Protocol write failed during TinyASR stream: {}", e);
                             return 1;
                         }
                         crate::memory::trim_freed_memory();
                         continue;
                     }
-                    Err(e) => run_error(e),
+                    Err(e) => Response::Error(e),
                 },
                 None => not_loaded(),
             },
@@ -242,6 +275,53 @@ fn serve_stream(
             }
             Request::StreamReset => {
                 stream.reset();
+                (Response::Ok, true)
+            }
+            _ => (
+                Response::Error("a stream is active; finalize or reset it first".to_string()),
+                false,
+            ),
+        };
+        write_message(output, &response, None)?;
+        if done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Serve requests against an active TinyASR stream until finalized or reset.
+fn serve_tinyasr_stream(
+    stream: TinyAsrStream<'_>,
+    requests: &mpsc::Receiver<Incoming>,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut stream = Some(stream);
+    while let Ok(Incoming { request, pcm }) = requests.recv() {
+        let (response, done) = match request {
+            Request::Feed => match stream.as_mut() {
+                Some(s) => {
+                    let (update, text) = s.feed(&pcm);
+                    (Response::Fed { update, text }, false)
+                }
+                None => (Response::Error("TinyASR stream already ended".into()), true),
+            },
+            Request::Finalize { want_language } => match stream.take() {
+                Some(s) => {
+                    let (update, text, language) = s.finalize(want_language);
+                    (
+                        Response::Finalized {
+                            update,
+                            text,
+                            language,
+                        },
+                        true,
+                    )
+                }
+                None => (Response::Error("TinyASR stream already ended".into()), true),
+            },
+            Request::StreamReset => {
+                stream = None;
                 (Response::Ok, true)
             }
             _ => (

@@ -97,10 +97,14 @@ tauri-plugin-dialog = "2.6"
 hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downloads", features = [
   "tokio",
 ] }
+# Pure-Rust, zero-dependency INT4 Zipformer/Zapformer ASR engine (vendored from
+# dkaraush/tinyasr @ 82df8aaa266baacd80f54f80459028dd24e55b31, Apache-2.0) for
+# Telegram TinyASR packs (30-38 MiB per language group, cross-platform SIMD CPU).
+tinyasr = { path = "crates/tinyasr" }
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
-flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
