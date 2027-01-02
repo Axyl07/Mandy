@@ -950,7 +950,7 @@ pub fn set_notice(app: &AppHandle, notice: Notice) {
     if let Ok(mut st) = shared.state.lock() {
         st.notice = Some(notice);
         st.notice_title = title;
-    }
+    };
 }
 
 pub fn update_position(app: &AppHandle) {
