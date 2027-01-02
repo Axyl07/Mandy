@@ -23,6 +23,8 @@ Press a shortcut, speak naturally, and get clean, context-aware text pasted stra
 - [Closing the Last Mile Beyond Handy](#closing-the-last-mile-beyond-handy)
 - [Screenshots](#screenshots)
 - [What Mandy Adds](#what-mandy-adds)
+  - [Ultra-Light Idle Architecture & Native Win32 Overlay](#ultra-light-idle-architecture--native-win32-overlay)
+  - [Native Telegram TinyASR Support](#native-telegram-tinyasr-support)
   - [Real-Time Local LLM Post-Processing](#real-time-local-llm-post-processing)
   - [Full-Display Screen Recognition & Phonetic Term Rescue](#full-display-screen-recognition--phonetic-term-rescue)
   - [Smart Formatting, Digits & Multipliers, Personal Dictionary](#smart-formatting-digits--multipliers-personal-dictionary)
@@ -77,6 +79,8 @@ Mandy keeps a strict two-stage pipeline, and the second stage is deliberately **
 
 | Where Mandy Goes Further       | Upstream Handy                                                | Mandy                                                                                                                                    |
 | :----------------------------- | :------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| **Idle Footprint & Speed**     | Always-resident Settings + overlay WebViews (~124 MB RAM, ~34 MB VRAM) | **On-demand Settings WebView + pure-Rust Win32 layered overlay**: **1.17 MB** idle Private RAM (**105× less**), **0 MB** idle VRAM, **0** idle WebView2 processes, `0.16 ms` overlay reveal, in-memory settings cache, and off-critical-path history persistence |
+| **Ultra-Light CPU ASR**        | Requires `transcribe-cpp` GGML/GGUF models                             | Built-in pure-Rust **Telegram TinyASR** engine (37 INT4 packs · `29–38 MB` each · 75 languages · `156 ms` cold load · `0 MB` VRAM · live streaming) |
 | **Stage-2 AI Cleanup**         | Basic post-processing prompt or raw transcript                | Managed local `llama-server` sidecar (CUDA / Vulkan / Metal / CPU) + smart cleanup prompt with `4096`-token context & KV cache reuse     |
 | **Long Dictation Latency**     | Runs post-processing only after recording stops               | **Real-time incremental cleanup** processes completed clauses while you speak so release only cleans the final tail                      |
 | **Screen & Term Recognition**  | Relies solely on ASR audio guesses                            | **Full-display OCR (Windows) + visible window & accessibility context** with phonetic/fuzzy matching (`"tripod"` → `Tripo3D`)            |
@@ -114,6 +118,32 @@ Mandy keeps a strict two-stage pipeline, and the second stage is deliberately **
 ---
 
 ## What Mandy Adds
+
+### Ultra-Light Idle Architecture & Native Win32 Overlay
+
+Mandy is engineered to stay nearly invisible in the background while remaining **100% compatible with upstream [Handy](https://github.com/cjpais/Handy)** settings, `history.db`, models, and UI updates:
+
+- **On-demand Settings WebView (Windows, macOS, Linux)**: Closing Settings tears down the browser renderer completely instead of keeping it hidden in RAM, and hidden tray launches skip spawning it until you open Settings.
+- **Pure-Rust native Win32 layered overlay (Windows)**: Replaces the always-resident hidden WebView2 overlay with a zero-dependency `UpdateLayeredWindow` pill and live streaming card (`0.16 ms` show latency, `0 MB` GPU VRAM, `0.00%` idle CPU, and **zero** background `msedgewebview2.exe` processes whenever Settings is closed). Set `HANDY_WEBVIEW_OVERLAY=1` to fall back to the WebView2 overlay anytime.
+- **Lazy Linux & macOS overlay**: Skips spawning the hidden overlay WebView entirely whenever `overlay_style` is set to _None_.
+- **End-to-end runtime optimizations**: In-memory `RwLock` settings cache (`62 µs` hot path), Windows working-set trimming (`SetProcessWorkingSetSize`), zero-GPU lazy TinyASR workers (skipping `ggml`/`Vulkan` DLL loads and boot-time GPU probes), off-critical-path WAV verification & SQLite history writes, cached feedback chimes, `--no-warmup` for faster `llama-server` cold starts, and automatic cleanup of redundant `.gz` download blobs.
+
+Measured live on Windows x64 (RTX 3070 · 12 logical cores · TinyASR + Gemma 3 4B):
+
+| Operating State / Metric | Before (`v0.12.2`) | After (`v0.12.3`) | Improvement |
+| :----------------------- | -----------------: | -----------------: | ----------: |
+| **Idle Tray — Active Private RAM** | `123.76 MB` | **`1.17 MB`** | **105.8× less (`-99.1%`)** |
+| **Idle Tray — Working Set** | `535.62 MB` | **`3.90 MB`** | **137.3× less (`-99.3%`)** |
+| **Idle Tray — Dedicated GPU VRAM** | `33.84 MB` | **`0.00 MB`** | **100% freed** |
+| **Idle Tray — Processes / Threads** | `8` (`7` WebView2) / `219` | **`1` (`0` WebView2) / `27`** | **8× fewer** |
+| **Mandy + TinyASR Warm (No LLM) RAM** | `187.27 MB` | **`8.51 MB`** (`1.61 MB` trimmed) | **22.0× less (`-95.5%`)** |
+| **Full Warm Stack (TinyASR + Gemma 3 4B)** | `692.33 MB` | **`333.89 MB`** | **2.07× less (`-51.8%`)** |
+| **TinyASR Cold Worker Spawn + Load** | `203–276 ms` | **`156 ms`** (`0 MB` VRAM) | **1.3× – 1.77× faster** |
+
+### Native Telegram TinyASR Support
+
+- **37 ultra-light INT4 language packs (`29–38 MB` each, 75 languages)**: One-click download in **Settings > Models** (including **TinyASR (English, Russian, Ukrainian)** under _For your languages_ and all regional packs via search) with automatic Silero VAD setup and automatic cleanup of compressed `.gz` download blobs (~34 MB saved per pack).
+- **Pure-Rust zero-GPU SIMD CPU engine**: Runs inside Mandy's isolated `--cpu-only` transcription worker without loading GPU or `transcribe-cpp` drivers — delivering **real-time Live streaming preview**, constant-RAM long-form file transcription, native Personal Dictionary vocabulary biasing, and full Stage-2 local LLM + Screen OCR compatibility across Windows, macOS, and Linux.
 
 ### <img src="docs/media/icons/llm.svg" alt="" width="22" height="22" /> Real-Time Local LLM Post-Processing
 
@@ -172,7 +202,7 @@ Prefer zero local LLM VRAM usage or larger 70B–120B cloud models? Select **Ope
 
 1. Download the latest installer for **Windows** (`.exe` / `.msi`), **macOS** (`.dmg`), or **Linux** (`.AppImage` / `.deb` / `.rpm`) from the [releases page](https://github.com/Axyl07/Mandy/releases) or build from source using [BUILD.md](BUILD.md).
 2. Install and launch **Mandy**, granting microphone and accessibility permissions when prompted.
-3. Open **Settings > Models** and download a speech model (such as `Parakeet Unified EN 0.6B`, `Qwen3-ASR 0.6B`, or `Whisper`).
+3. Open **Settings > Models** and download a speech model (such as `TinyASR` for ultra-light CPU streaming, `Parakeet Unified EN 0.6B`, `Qwen3-ASR 0.6B`, or `Whisper`).
 4. Open **Settings > Post Process** to install `llama-server` and download a local LLM (e.g., `Gemma 3 4B`), or configure a cloud provider.
 5. Set your keyboard shortcut in **Settings > General** and start dictating.
 
@@ -207,7 +237,7 @@ Mandy retains all of Handy's cross-platform speech capture, desktop integration,
 
 - **Configurable shortcuts**: Hold-to-record, tap-to-toggle, or dedicated Hold-only / Toggle-only bindings.
 - **Silero VAD**: Filters silence before transcription.
-- **Broad ASR model catalog**: Supports Whisper (`Tiny` / `Small` / `Medium` / `Large v3` / `Large v3 Turbo`), Parakeet (`Unified EN 0.6B`, `TDT 0.6B v3`, `Nemotron Streaming`), Qwen3-ASR (`0.6B`, `1.7B`), Cohere Transcribe 2, Canary, Moonshine, SenseVoice, Granite Speech, Voxtral, and custom Whisper GGML `.bin` models placed in `{app_data_dir}/models/`.
+- **Broad ASR model catalog**: Supports Telegram TinyASR (37 ultra-light `29–38 MB` INT4 packs across 75 languages), Whisper (`Tiny` / `Small` / `Medium` / `Large v3` / `Large v3 Turbo`), Parakeet (`Unified EN 0.6B`, `TDT 0.6B v3`, `Nemotron Streaming`), Qwen3-ASR (`0.6B`, `1.7B`), Cohere Transcribe 2, Canary, Moonshine, SenseVoice, Granite Speech, Voxtral, and custom Whisper GGML `.bin` models placed in `{app_data_dir}/models/`.
 - **History & audio playback**: Browse past transcriptions alongside saved audio locally.
 - **Pasting & feedback**: Supports clipboard paste (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`), direct typing, optional auto-submit, reliable clipboard restoration (`Reliable Paste (Beta)` in Debug mode), live or minimal floating overlay, and sound cues.
 - **Cross-platform support**: Works natively on Windows, macOS, and Linux.
