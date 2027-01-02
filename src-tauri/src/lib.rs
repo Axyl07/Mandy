@@ -18,8 +18,20 @@ mod languages;
 mod llm_client;
 mod managers;
 mod memory;
+#[cfg(target_os = "linux")]
+mod native_overlay_linux;
+#[cfg(target_os = "macos")]
+mod native_overlay_macos;
 #[cfg(target_os = "windows")]
 mod native_overlay_win;
+
+#[cfg(target_os = "linux")]
+pub(crate) use native_overlay_linux as native_overlay;
+#[cfg(target_os = "macos")]
+pub(crate) use native_overlay_macos as native_overlay;
+#[cfg(target_os = "windows")]
+pub(crate) use native_overlay_win as native_overlay;
+
 mod notices;
 mod overlay;
 mod paste_tx;
@@ -506,20 +518,17 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Refresh tray menu when model state changes
     let app_handle_for_listener = app_handle.clone();
     app_handle.listen("model-state-changed", move |event| {
-        #[cfg(target_os = "windows")]
-        if crate::native_overlay_win::is_enabled() {
+        if crate::native_overlay::is_enabled() {
             if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
                 match payload.get("event_type").and_then(|v| v.as_str()) {
-                    Some("loading_started") => crate::native_overlay_win::set_model_loading(true),
+                    Some("loading_started") => crate::native_overlay::set_model_loading(true),
                     Some("loading_completed" | "loading_failed") => {
-                        crate::native_overlay_win::set_model_loading(false)
+                        crate::native_overlay::set_model_loading(false)
                     }
                     _ => {}
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = event;
         tray::update_tray_menu(&app_handle_for_listener);
     });
     // A download or delete can change what the language submenu offers (the

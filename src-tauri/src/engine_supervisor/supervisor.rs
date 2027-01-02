@@ -17,6 +17,7 @@
 use super::protocol::{
     encode_message, read_message, DeviceInfo, DeviceSelector, LoadedInfo, Request, Response,
 };
+use super::tinyasr_engine::{OwnedTinyAsrStream, TinyAsrEngine};
 use super::worker::LOG_LINE_PREFIX;
 use super::{CPU_ONLY_FLAG, LOG_LEVEL_ENV, WORKER_FLAG};
 use log::{debug, error, info, warn, Level};
@@ -346,6 +347,8 @@ impl EngineSupervisor {
         let owner = Owner {
             shared: Arc::clone(&shared),
             worker: None,
+            tinyasr: None,
+            tinyasr_stream: None,
             spec: None,
             stream: None,
             unloads_done: 0,
@@ -637,8 +640,13 @@ struct ActiveStream {
 
 struct Owner {
     shared: Arc<Shared>,
-    /// The single worker slot.
+    /// The single transcribe.cpp worker slot.
     worker: Option<Worker>,
+    /// Pure-Rust TinyASR engine hosted in-process (zero child-process spawn,
+    /// zero duplicate exe mapping, zero stdin/stdout IPC serialization).
+    tinyasr: Option<TinyAsrEngine>,
+    /// Active in-process TinyASR streaming session.
+    tinyasr_stream: Option<OwnedTinyAsrStream>,
     /// The model the app asked for. Outlives its worker: after a crash,
     /// hang or cancel the next use starts a fresh worker for it.
     spec: Option<LoadSpec>,
@@ -702,6 +710,24 @@ impl Owner {
 
     fn load(&mut self, spec: LoadSpec) -> Result<LoadedInfo, EngineError> {
         self.unload();
+        if crate::tinyasr_models::is_tinyasr_path(&spec.path) {
+            let started = Instant::now();
+            match TinyAsrEngine::load(&spec.path) {
+                Ok((engine, info)) => {
+                    info!(
+                        "In-process TinyASR loaded '{}' in {}ms (zero worker process)",
+                        spec.path.display(),
+                        started.elapsed().as_millis()
+                    );
+                    self.spec = Some(spec);
+                    self.tinyasr = Some(engine);
+                    self.publish_loaded(&info);
+                    crate::memory::trim_freed_memory();
+                    return Ok(info);
+                }
+                Err(e) => return Err(EngineError::Failed(e)),
+            }
+        }
         self.spec = Some(spec);
         let result = self.start();
         if result.is_err() {
@@ -711,8 +737,10 @@ impl Owner {
     }
 
     fn unload(&mut self) {
-        // The worker's exit ends any stream; no need to reset it first.
+        // The worker's exit ends any stream; drop in-process TinyASR cleanly too.
         self.stream = None;
+        self.tinyasr_stream = None;
+        let had_tinyasr = self.tinyasr.take().is_some();
         if let Some(worker) = self.worker.take() {
             let started = Instant::now();
             let pid = worker.control.pid;
@@ -722,6 +750,10 @@ impl Owner {
                 pid,
                 started.elapsed().as_millis()
             );
+        }
+        if had_tinyasr {
+            debug!("In-process TinyASR model unloaded");
+            crate::memory::trim_freed_memory();
         }
         self.spec = None;
         *lock(&self.shared.loaded) = None;
@@ -918,6 +950,17 @@ impl Owner {
     ) -> Result<Transcript, EngineError> {
         // A stream left open would make the worker refuse the run.
         self.end_stream();
+        if let Some(engine) = self.tinyasr.as_ref() {
+            if self.shared.cancelled_since(epoch) {
+                return Err(EngineError::Cancelled);
+            }
+            let result = engine.run(pcm, run).map_err(EngineError::Failed);
+            crate::memory::trim_freed_memory();
+            if self.shared.cancelled_since(epoch) {
+                return Err(EngineError::Cancelled);
+            }
+            return result;
+        }
         let request = Request::Run {
             options: run.clone(),
         };
@@ -968,6 +1011,14 @@ impl Owner {
         if self.shared.cancelled_since(active.epoch) {
             return Err(EngineError::Cancelled);
         }
+        if let Some(engine) = self.tinyasr.as_ref() {
+            let owned = engine
+                .start_owned_stream(run)
+                .map_err(EngineError::Failed)?;
+            self.tinyasr_stream = Some(owned);
+            self.stream = Some(active);
+            return Ok(());
+        }
         self.ensure_worker()?;
         let worker = self.worker.as_mut().expect("worker was just ensured");
         let request = Request::StreamBegin {
@@ -998,10 +1049,35 @@ impl Owner {
             return;
         };
         // Skipped once the caller dropped its handle or cancelled.
-        if stream.closed.load(Ordering::Acquire)
-            || self.shared.cancelled_since(stream.epoch)
-            || self.worker.is_none()
-        {
+        if stream.closed.load(Ordering::Acquire) || self.shared.cancelled_since(stream.epoch) {
+            return;
+        }
+        if let Some(tstream) = self.tinyasr_stream.as_ref() {
+            let started = Instant::now();
+            match tstream.feed(pcm.to_vec()) {
+                Ok((update, text)) => {
+                    let Some(stream) = self.stream.as_mut() else {
+                        return;
+                    };
+                    stream.pending_ms = pending_ms(&update);
+                    let progress = StreamProgress {
+                        update,
+                        text,
+                        elapsed: started.elapsed(),
+                    };
+                    if catch_unwind(AssertUnwindSafe(|| (stream.on_progress)(progress))).is_err() {
+                        error!("Live transcription callback panicked");
+                    }
+                }
+                Err(message) => {
+                    warn!("In-process TinyASR stream feed failed: {}", message);
+                    self.stream = None;
+                    self.tinyasr_stream = None;
+                }
+            }
+            return;
+        }
+        if self.worker.is_none() {
             return;
         }
         let epoch = stream.epoch;
@@ -1053,6 +1129,27 @@ impl Owner {
             // Lost earlier (or replaced): fall back to batch.
             return Ok(None);
         };
+        if let Some(tstream) = self.tinyasr_stream.take() {
+            let started = Instant::now();
+            match tstream.finalize(want_language) {
+                Ok((update, text, language)) => {
+                    crate::memory::trim_freed_memory();
+                    if self.shared.cancelled_since(epoch) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    return Ok(Some(Finalized {
+                        update,
+                        text,
+                        language,
+                        elapsed: started.elapsed(),
+                    }));
+                }
+                Err(message) => {
+                    error!("In-process TinyASR stream finalize failed: {}", message);
+                    return Ok(None);
+                }
+            }
+        }
         if self.worker.is_none() {
             return Ok(None);
         }
@@ -1093,6 +1190,7 @@ impl Owner {
     }
 
     fn end_stream(&mut self) {
+        self.tinyasr_stream = None;
         if self.stream.take().is_some() {
             self.reset_worker_stream();
         }

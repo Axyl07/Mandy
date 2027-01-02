@@ -881,7 +881,7 @@ pub struct AppSettings {
     pub theme: Theme,
     #[serde(default)]
     pub experimental_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_lazy_stream_close")]
     pub lazy_stream_close: bool,
     /// Experimental, macOS only: move a Bluetooth headset (AirPods) to this
     /// Mac while recording, so its microphone does not return silence while
@@ -899,7 +899,7 @@ pub struct AppSettings {
     /// Debug-gated ("beta") receipt-sequenced paste: restore the clipboard only
     /// after the target app actually reads the transcript, instead of after a
     /// fixed delay. See `paste_tx`. macOS and Windows only.
-    #[serde(default)]
+    #[serde(default = "default_reliable_paste")]
     pub reliable_paste: bool,
     #[serde(default = "default_typing_tool")]
     pub typing_tool: TypingTool,
@@ -964,6 +964,14 @@ fn default_hold_threshold_ms() -> u64 {
 
 fn default_always_on_microphone() -> bool {
     false
+}
+
+fn default_lazy_stream_close() -> bool {
+    true
+}
+
+fn default_reliable_paste() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
 }
 
 fn default_translate_to_english() -> bool {
@@ -1451,13 +1459,13 @@ pub fn get_default_settings() -> AppSettings {
         app_language: default_app_language(),
         theme: default_theme(),
         experimental_enabled: false,
-        lazy_stream_close: false,
+        lazy_stream_close: default_lazy_stream_close(),
         airpods_mode: false,
         keyboard_implementation: KeyboardImplementation::default(),
         show_tray_icon: default_show_tray_icon(),
         paste_delay_ms: default_paste_delay_ms(),
         paste_delay_after_ms: default_paste_delay_after_ms(),
-        reliable_paste: false,
+        reliable_paste: default_reliable_paste(),
         typing_tool: default_typing_tool(),
         external_script_path: None,
         filler_word_removal_enabled: default_filler_word_removal_enabled(),
@@ -1570,6 +1578,20 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
 
         if apply_settings_migrations(&mut settings, &settings_value) {
             updated = true;
+        }
+
+        // One-time v0.12.4 performance defaults upgrade (stored as a separate
+        // store key so AppSettings / bindings.ts stay 100% upstream-identical).
+        if store.get("mandy_perf_v0124").is_none() {
+            if !settings.lazy_stream_close {
+                settings.lazy_stream_close = true;
+                updated = true;
+            }
+            if default_reliable_paste() && !settings.reliable_paste {
+                settings.reliable_paste = true;
+                updated = true;
+            }
+            store.set("mandy_perf_v0124", serde_json::Value::Bool(true));
         }
 
         // Merge in any bindings added since this store was written.

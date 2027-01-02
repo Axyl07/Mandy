@@ -9,12 +9,13 @@
 use super::protocol::LoadedInfo;
 use crate::tinyasr_models::TINYASR_VAD_LOCAL_NAME;
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 use transcribe_cpp::{
     Capabilities, RunOptions, StreamText, StreamUpdate, TimestampKind, Transcript,
 };
 
 pub struct TinyAsrEngine {
-    models: tinyasr::Models,
+    models: Arc<tinyasr::Models>,
 }
 
 impl TinyAsrEngine {
@@ -75,7 +76,12 @@ impl TinyAsrEngine {
             supports_vocabulary: true,
         };
 
-        Ok((Self { models }, info))
+        Ok((
+            Self {
+                models: Arc::new(models),
+            },
+            info,
+        ))
     }
 
     /// Run full-context chunked batch transcription over `pcm` (16 kHz mono f32).
@@ -140,6 +146,135 @@ impl TinyAsrEngine {
             revision: 0,
             input_samples: 0,
         })
+    }
+
+    /// Begin an owned in-process live streaming session backed by a lightweight
+    /// dedicated thread holding an `Arc<tinyasr::Models>` (zero `unsafe`, zero
+    /// child-process spawn, zero stdin/stdout IPC serialization).
+    pub fn start_owned_stream(&self, options: &RunOptions) -> Result<OwnedTinyAsrStream, String> {
+        let lang = resolve_tinyasr_lang(&self.models, options.language.as_deref())?;
+        let vocab: Vec<String> = options
+            .vocabulary
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let models = Arc::clone(&self.models);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<TinyStreamCmd>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+
+        let handle = std::thread::Builder::new()
+            .name("tinyasr-stream".into())
+            .spawn(move || {
+                let mut session =
+                    match tinyasr::Session::new(&models, &lang, tinyasr::Options::default()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                if !vocab.is_empty() {
+                    let refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+                    session.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+                }
+                let _ = init_tx.send(Ok(()));
+
+                let mut stream = TinyAsrStream {
+                    session,
+                    lang: canonical_handy_lang(&lang),
+                    committed_words: Vec::new(),
+                    tentative_words: Vec::new(),
+                    last_committed: String::new(),
+                    last_tentative: String::new(),
+                    revision: 0,
+                    input_samples: 0,
+                };
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        TinyStreamCmd::Feed(pcm, reply) => {
+                            let res = stream.feed(&pcm);
+                            let _ = reply.send(res);
+                        }
+                        TinyStreamCmd::Finalize(want_language, reply) => {
+                            let res = stream.finalize(want_language);
+                            let _ = reply.send(res);
+                            break;
+                        }
+                        TinyStreamCmd::Cancel => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn TinyASR stream thread: {e}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(OwnedTinyAsrStream {
+                tx: cmd_tx,
+                handle: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("TinyASR stream thread exited during initialization".to_string())
+            }
+        }
+    }
+}
+
+enum TinyStreamCmd {
+    Feed(Vec<f32>, mpsc::Sender<(StreamUpdate, Option<StreamText>)>),
+    Finalize(
+        bool,
+        mpsc::Sender<(StreamUpdate, StreamText, Option<String>)>,
+    ),
+    Cancel,
+}
+
+pub struct OwnedTinyAsrStream {
+    tx: mpsc::Sender<TinyStreamCmd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OwnedTinyAsrStream {
+    pub fn feed(&self, pcm: Vec<f32>) -> Result<(StreamUpdate, Option<StreamText>), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(TinyStreamCmd::Feed(pcm, reply_tx))
+            .map_err(|_| "TinyASR stream channel closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "TinyASR stream ended during feed".to_string())
+    }
+
+    pub fn finalize(
+        mut self,
+        want_language: bool,
+    ) -> Result<(StreamUpdate, StreamText, Option<String>), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(TinyStreamCmd::Finalize(want_language, reply_tx))
+            .map_err(|_| "TinyASR stream channel closed".to_string())?;
+        let res = reply_rx
+            .recv()
+            .map_err(|_| "TinyASR stream ended during finalize".to_string());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        res
+    }
+}
+
+impl Drop for OwnedTinyAsrStream {
+    fn drop(&mut self) {
+        let _ = self.tx.send(TinyStreamCmd::Cancel);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 

@@ -407,6 +407,15 @@ fn place_windows_overlay(
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn calculate_overlay_position_for_native(
+    app_handle: &AppHandle,
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64)> {
+    calculate_overlay_position(app_handle, width, height)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn get_monitor_with_cursor_for_native(app_handle: &AppHandle) -> Option<tauri::Monitor> {
     get_monitor_with_cursor(app_handle)
@@ -441,9 +450,8 @@ pub(crate) fn windows_overlay_bounds_pub(
 /// Creates the recording overlay window and keeps it hidden by default
 #[cfg(not(target_os = "macos"))]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::init(app_handle);
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::init(app_handle);
         return;
     }
 
@@ -535,6 +543,10 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// Creates the recording overlay panel and keeps it hidden by default (macOS)
 #[cfg(target_os = "macos")]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::init(app_handle);
+        return;
+    }
     if settings::get_settings(app_handle).overlay_style == OverlayStyle::None {
         return;
     }
@@ -587,10 +599,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
+    if crate::native_overlay::is_enabled() {
         OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
-        crate::native_overlay_win::show(app_handle, state);
+        crate::native_overlay::show(app_handle, state);
         return;
     }
 
@@ -704,9 +715,8 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
         return;
     }
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::set_recording_ready();
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::set_recording_ready();
         return;
     }
 
@@ -751,11 +761,10 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
 
     let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::set_notice(app_handle, notice.clone());
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::set_notice(app_handle, notice.clone());
         OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
-        crate::native_overlay_win::show(app_handle, state);
+        crate::native_overlay::show(app_handle, state);
         let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
         let handle = app_handle.clone();
@@ -799,9 +808,8 @@ pub fn is_session_showing() -> bool {
 
 /// Updates the overlay window position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::update_position(app_handle);
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::update_position(app_handle);
         return;
     }
 
@@ -874,9 +882,8 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::hide();
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::hide();
         return;
     }
 
@@ -926,10 +933,9 @@ pub fn sync_overlay_style(app_handle: &AppHandle, style: OverlayStyle) {
     let enabled = style != OverlayStyle::None;
     update_overlay_enabled_cache(enabled);
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
+    if crate::native_overlay::is_enabled() {
         if !enabled {
-            crate::native_overlay_win::hide();
+            crate::native_overlay::hide();
         }
         return;
     }
@@ -959,9 +965,8 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
         return;
     }
 
-    #[cfg(target_os = "windows")]
-    if crate::native_overlay_win::is_enabled() {
-        crate::native_overlay_win::set_levels(levels);
+    if crate::native_overlay::is_enabled() {
+        crate::native_overlay::set_levels(levels);
         return;
     }
 

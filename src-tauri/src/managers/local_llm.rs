@@ -80,13 +80,35 @@ const CURATED_MODELS: &[CuratedModelSpec] = &[
     CuratedModelSpec {
         id: "qwen3-1.7b-q4_k_m",
         name: "Qwen3 1.7B (Q4_K_M)",
-        description: "Ultra-low VRAM (~1.5 GB) and fastest token generation when gaming or running heavy GPU workloads.",
+        description: "Ultra-low VRAM (~1.5 GB) and fast token generation when gaming or running heavy GPU workloads.",
         repo_id: "unsloth/Qwen3-1.7B-GGUF",
         filename: "Qwen3-1.7B-Q4_K_M.gguf",
         size_bytes: 1_107_409_472,
         vram_gb: 1.5,
         recommended: false,
         supports_thinking: true,
+    },
+    CuratedModelSpec {
+        id: "qwen2.5-1.5b-instruct-q4_k_m",
+        name: "Qwen2.5 1.5B Instruct (Q4_K_M)",
+        description: "Sub-300 ms non-thinking cleanup with ~1.2 GB VRAM for instant everyday dictation.",
+        repo_id: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        size_bytes: 1_117_320_736,
+        vram_gb: 1.2,
+        recommended: false,
+        supports_thinking: false,
+    },
+    CuratedModelSpec {
+        id: "gemma-3-1b-it-q4_k_m",
+        name: "Gemma 3 1B Instruct (Q4_K_M)",
+        description: "Fastest & lightest (~1.0 GB VRAM, ~200 ms) English prose cleanup for low-VRAM or gaming setups.",
+        repo_id: "unsloth/gemma-3-1b-it-GGUF",
+        filename: "gemma-3-1b-it-Q4_K_M.gguf",
+        size_bytes: 806_058_240,
+        vram_gb: 1.0,
+        recommended: false,
+        supports_thinking: false,
     },
 ];
 
@@ -729,8 +751,11 @@ impl LocalLlmManager {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            // `DETACHED_PROCESS` avoids spawning a hidden `conhost.exe` child
+            // process (~8 MB WS, 4 threads, 106 handles) while keeping piped
+            // stderr and our kill-on-close Job Object fully intact.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(DETACHED_PROCESS);
         }
 
         let mut child = cmd.spawn().map_err(|e| {

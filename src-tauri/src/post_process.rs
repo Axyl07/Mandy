@@ -163,10 +163,16 @@ pub fn dynamic_max_tokens(raw_transcript: &str, selected_text: Option<&str>) -> 
             .saturating_mul(3)
             .saturating_add(transcript_words.saturating_mul(2))
             .saturating_add(128)
+            .clamp(128, 2048)
     } else {
-        transcript_words.saturating_mul(3).saturating_add(96)
+        // Tighter output ceiling on plain dictation cleanup keeps worst-case
+        // latency bounded while still giving >2x room for punctuation & formatting.
+        transcript_words
+            .saturating_mul(2)
+            .saturating_add(48)
+            .clamp(64, 2048)
     };
-    budget.clamp(128, 2048)
+    budget
 }
 
 /// Build the static, KV-cacheable system prompt combining the user's prompt
@@ -801,8 +807,18 @@ pub fn try_short_utterance_fast_path(
 
     let trimmed = raw_transcript.trim();
     let word_count = trimmed.split_whitespace().count();
-    if word_count == 0 || word_count >= 7 {
+    if word_count == 0 || word_count >= 10 {
         return None;
+    }
+
+    // For 7..9 word utterances, stay conservative: require a single clean clause
+    // with no internal sentence boundary so multi-sentence dictations still get
+    // full Stage-2 punctuation & polish.
+    if word_count >= 7 {
+        let interior = trimmed.trim_end_matches(['.', '!', '?']);
+        if interior.contains(['.', '!', '?', ';', ':', '\n']) {
+            return None;
+        }
     }
 
     // Never skip LLM on self-corrections, lists, or spoken voice-command/snippet tokens.
